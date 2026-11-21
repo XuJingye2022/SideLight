@@ -213,6 +213,12 @@ npm run roundtrip  # 只在改动编辑器或 markdown 序列化时跑
 - **Playwright 的 Chromium 自带 `window.FileSystemObserver`**：第 146 轮合成句柄 `observe()` 直接抛错退回轮询——要确定性测「没有 observer → 轮询 + `focus` 补刷」，得在**打开文件夹之前** `delete window.FileSystemObserver`。
 - **`FileTree` 目录行的 `textContent` 带折叠字形**：第 146 轮目录行读出来是 `▸ sub`，按 `=== 'sub'` 找行 0 命中；断言前剥掉 `[▸▾]`。
 - **`refreshingRef` 是停笔自动保存的隐形闸**：`runAutoSave` 原来见 `refreshingRef.current` 直接 return，新增任何刷新入口（第 146 轮 2.5 s 后台轮询）都会静默吃掉那一次保存；改刷新时要查这个早退是否该改成「重新排队」。
+- **Low 标签的 exe 会被 Windows 按 min(用户, 文件) 启动**：在 Low 会话里构建/解压会把 `Sidelight.exe` 标成 Low；Medium 用户双击也变 Low，保存被 Windows 拒。用管理员运行 `packaging/relabel-medium.ps1`（或 `icacls <exe> /setintegritylevel Medium`）修；发布前必须跑 `icacls` 验证没有 `Low Mandatory Level`。2026-11-21 第 147 轮实测：Typora 无 Low 标签所以 Medium；Sidelight 便携 exe 带 Low 所以双击仍 Low。
+- **删 `packaging/README.txt` 时必须同步删 `installer.nsi` 的 `File` 行**：第 147 轮只发 setup 时删了便携 README，NSIS 第 135 行仍 `File "..\packaging\README.txt"`；本地 `installer.ps1` 和 Windows release 构建都报 `File: ... no files found`，v0.32.2 第一次 release 因此失败。改 `.nsi` 后必须保持 UTF-8 BOM（无 BOM 会报 `Bad text encoding`），并在本地跑一次 `packaging\installer.ps1`。
+- **发布 tag 不能指向失败提交**：v0.32.2 第一次 tag 指向 `db9de49`，release 失败且只有源码资产；修复提交后要把 `v0.32.2` 移到新提交并 force push，让 release 工作流重跑。重跑前先核对 `package.json`、CHANGELOG 标题与 `installer.nsi` 的 `File` 引用。
+- **大推送前先看落后多少**：v0.32.2 发版时本地 `main` 落后远程很多，一次推了 4,733 个对象 / 85.05 MiB，网络 100–300 KiB/s，上传约 14 分钟。推送前跑 `git rev-list --count origin/main..main`，数量大就分批，别等发版当天才推。
+- **Release 构建失败时 Release 页只有源码资产**：v0.32.2 第一次发布失败后，Release 只有 Source code，没有 setup.exe / SHA256SUMS。宣布发布前在 Release 页核对资产：Windows setup.exe、macOS zip、SHA256SUMS 三样都在。
+- **新增的坑写进第 8 节，一行一条**：第 147 轮把三条新坑追加到第 9 节列表末尾，其中两条还挤在同一行；读的人会漏。第 8 节才是踩坑清单。
 
 ## 9. 迭代调度（v4，2026-11-20）
 
@@ -227,5 +233,3 @@ v3 的「一条一轮、每条都走 planner+critic+executor+tester、每轮全�
 - 定位：先用 CodeGraph CLI（`.tmp/codegraph/node_modules/@colbymchenry/codegraph/npm-shim.js query|node|callers|impact`），找不到再 read/grep；同一符号不重复查。
 - 切档判据：改 <2 个文件且不动序列化 / 保存 / 批注模型 → 快车道；否则慢车道。
 - 停止：队列空 + 复查 0 个 P0/P1；P2 不阻塞。
-- **Low 标签的 exe 会被 Windows 按 min(用户, 文件) 启动**：在 Low 会话里构建/解压会把 `Sidelight.exe` 标成 Low；Medium 用户双击也变 Low，保存被 Windows 拒。用管理员运行 `packaging/relabel-medium.ps1`（或 `icacls <exe> /setintegritylevel Medium`）修；发布前必须跑 `icacls` 验证没有 `Low Mandatory Level`。2026-11-21 第 147 轮实测：Typora 无 Low 标签所以 Medium；Sidelight 便携 exe 带 Low 所以双击仍 Low。- **删 `packaging/README.txt` 时必须同步删 `installer.nsi` 的 `File` 行**：第 147 轮只发 setup 时删了便携 README，NSIS 第 135 行仍 `File "..\packaging\README.txt"`；本地 `installer.ps1` 和 Windows release 构建都报 `File: ... no files found`，v0.32.2 第一次 release 因此失败。改 `.nsi` 后必须保持 UTF-8 BOM（无 BOM 会报 `Bad text encoding`），并在本地跑一次 `packaging\installer.ps1`。
-- **发布 tag 不能指向失败提交**：v0.32.2 第一次 tag 指向 `db9de49`，release 失败且只有源码资产；修复提交后要把 `v0.32.2` 移到新提交并 force push，让 release 工作流重跑。重跑前先核对 `package.json`、CHANGELOG 标题与 `installer.nsi` 的 `File` 引用。
