@@ -1,4 +1,13 @@
-import { Suspense, lazy, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react'
+import {
+  Suspense,
+  lazy,
+  useEffect,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
+} from 'react'
 
 import {
   ANNOTATION_PRIORITIES,
@@ -15,6 +24,7 @@ import {
 } from '../lib/annotations.ts'
 import type { VerifyState } from '../lib/autoVerify.ts'
 import type { Block } from '../lib/context.ts'
+import { externalDomain, openExternalUrl } from '../lib/externalLink.ts'
 import { noteAriaLabel, noteJumpKey } from '../lib/noteA11y.ts'
 import type { Settings } from '../lib/settings.ts'
 import type { Workspace } from '../lib/workspace.ts'
@@ -583,13 +593,29 @@ export function MarginRail({
           {annotation.sources && annotation.sources.length > 0 && (
             <>
               <ul className="sources">
-                {annotation.sources.map((source) => (
-                  <li key={source.url}>
-                    <a href={source.url} target="_blank" rel="noreferrer noreferrer">
-                      {source.title}
-                    </a>
-                  </li>
-                ))}
+                {annotation.sources.map((source) => {
+                  const domain = externalDomain(source.url) || source.title
+                  const open = (event: ReactMouseEvent) => {
+                    // 冒泡到卡片会触发 onFocusNote 改正文选区；打开外链是独立动作
+                    event.stopPropagation()
+                    openExternalUrl(source.url)
+                  }
+                  return (
+                    <li key={source.url}>
+                      <button type="button" className="source-title" onClick={open}>
+                        {source.title}
+                      </button>
+                      <button
+                        type="button"
+                        className="source-open"
+                        aria-label={`在浏览器打开 ${domain}`}
+                        onClick={open}
+                      >
+                        在浏览器打开
+                      </button>
+                    </li>
+                  )
+                })}
               </ul>
               <button
                 type="button"

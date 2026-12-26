@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.IO.Pipes;
@@ -20,6 +21,7 @@ static class Program
     const string PIPE_NAME = "Sidelight.argv";
     const int DEFAULT_PORT = 47821;
     const string DOC_KEY = "sidelight.doc.v1";
+    const int MaxExternalUrlLength = 4096;
 
     static int port = DEFAULT_PORT;
     static string wwwRoot;
@@ -773,6 +775,11 @@ static class Program
                 HandleRecentMessage(senderCore, type, msg);
                 return;
             }
+            if (type == "openExternal")
+            {
+                HandleOpenExternal(senderCore, msg);
+                return;
+            }
             if (type != "save") return;
 
             string id = msg.ContainsKey("id") ? Convert.ToString(msg["id"]) : Guid.NewGuid().ToString("N");
@@ -802,6 +809,57 @@ static class Program
         {
             Log("save message failed " + ex.GetType().Name);
         }
+    }
+
+    // 来源链接：只允许绝对 http/https URI，用系统默认浏览器打开；不接受任意命令与协议。
+    static bool TryGetExternalUri(string raw, out Uri uri)
+    {
+        uri = null;
+        if (string.IsNullOrEmpty(raw) || raw.Length > MaxExternalUrlLength) return false;
+        Uri parsed;
+        if (!Uri.TryCreate(raw, UriKind.Absolute, out parsed)) return false;
+        if (!string.Equals(parsed.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(parsed.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)) return false;
+        if (string.IsNullOrEmpty(parsed.Host)) return false;
+        uri = parsed;
+        return true;
+    }
+
+    static void HandleOpenExternal(CoreWebView2 page, Dictionary<string, object> msg)
+    {
+        string rawId = msg.ContainsKey("id") ? Convert.ToString(msg["id"]) : null;
+        string id = string.IsNullOrEmpty(rawId) || rawId.Length > 128 ? Guid.NewGuid().ToString("N") : rawId;
+        string raw = msg.ContainsKey("url") ? Convert.ToString(msg["url"]) : null;
+        Uri uri;
+        if (!TryGetExternalUri(raw, out uri))
+        {
+            Log("openExternal rejected reason=uri id=" + id);
+            PostOpenResult(page, id, false, "INVALID_URL");
+            return;
+        }
+        try
+        {
+            Process.Start(new ProcessStartInfo(uri.AbsoluteUri) { UseShellExecute = true });
+            Log("openExternal ok");
+            PostOpenResult(page, id, true, null);
+        }
+        catch (Exception ex)
+        {
+            Log("openExternal failed " + ex.GetType().Name);
+            PostOpenResult(page, id, false, "OPEN_FAILED");
+        }
+    }
+
+    static void PostOpenResult(CoreWebView2 page, string id, bool ok, string error)
+    {
+        if (page == null) return;
+        Dictionary<string, object> msg = new Dictionary<string, object>();
+        msg["v"] = 1;
+        msg["type"] = "open-result";
+        msg["id"] = id;
+        msg["ok"] = ok;
+        if (!ok) msg["error"] = error ?? "OPEN_FAILED";
+        page.PostWebMessageAsJson(json.Serialize(msg));
     }
 
     static string SaveDocument(string id, string text)

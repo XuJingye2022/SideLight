@@ -154,6 +154,7 @@ import {
   setHostAssetMode,
 } from './lib/assetResolve.ts'
 import { ResolvingImage } from './lib/assetImage.ts'
+import { consumeOpenResult, onExternalOpenFailure } from './lib/externalLink.ts'
 import { getHostTransport, type HostTransport } from './lib/hostBridge.ts'
 import { loadSession, permissionOf, restorePlan, saveSession } from './lib/session.ts'
 
@@ -4776,6 +4777,9 @@ export default function App() {
     hostSaveSuccessRef.current = applyHostSaveSuccess
   }, [applyHostSaveSuccess])
 
+  // 来源链接打开失败（宿主 open-result 或浏览器环境）：用现有 toast 报中文；成功不提示
+  useEffect(() => onExternalOpenFailure((text) => setNotice({ text, kind: 'error' })), [])
+
   // 宿主回包：只认 pendingIds 里的 id；失败保留 dirty，可重试
   useEffect(() => {
     if (!host) return
@@ -4805,6 +4809,12 @@ export default function App() {
 
       if (data.type === 'close-request') {
         setCloseRequested(true)
+        return
+      }
+
+      if (data.type === 'open-result') {
+        // 只认本次发出的请求 id；失败由 externalLink 的失败订阅转成中文 toast
+        consumeOpenResult(data)
         return
       }
 

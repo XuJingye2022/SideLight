@@ -352,6 +352,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
                 send(["v": 1, "type": "recent-restore-result", "id": id, "ok": true])
             }
 
+        case "openExternal":
+            // 来源链接：只允许绝对 http/https 地址，交给系统默认浏览器打开
+            let raw = body["url"] as? String ?? ""
+            if raw.isEmpty || raw.utf8.count > 4096 {
+                send(["v": 1, "type": "open-result", "id": id, "ok": false, "error": "INVALID_URL"])
+                return
+            }
+            guard let url = URL(string: raw),
+                  let scheme = url.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https",
+                  let host = url.host, !host.isEmpty else {
+                send(["v": 1, "type": "open-result", "id": id, "ok": false, "error": "INVALID_URL"])
+                return
+            }
+            if NSWorkspace.shared.open(url) {
+                send(["v": 1, "type": "open-result", "id": id, "ok": true])
+            } else {
+                send(["v": 1, "type": "open-result", "id": id, "ok": false, "error": "OPEN_FAILED"])
+            }
+
         case "close-answer":
             handleCloseAnswer(body)
 
