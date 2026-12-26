@@ -43,6 +43,9 @@ const SettingsDialog = lazy(() =>
 const ShortcutsDialog = lazy(() =>
   import('./components/ShortcutsDialog.tsx').then((module) => ({ default: module.ShortcutsDialog })),
 )
+const GitDialog = lazy(() =>
+  import('./components/GitDialog.tsx').then((module) => ({ default: module.GitDialog })),
+)
 // 字数明细面板只在点状态栏时加载
 const StatsDetail = lazy(() =>
   import('./components/StatsDetail.tsx').then((module) => ({ default: module.StatsDetail })),
@@ -464,6 +467,8 @@ export default function App() {
   const simulated = !hasKey(settings)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [shortcutsOpen, setShortcutsOpen] = useState(false)
+  /** issue #5：独立的「文件 → Git…」对话框；不占右栏 tab，关闭即卸载 */
+  const [gitOpen, setGitOpen] = useState(false)
   /** 第 143 轮 B1：Ctrl+Alt+E 请求文件菜单打开并聚焦导出组（token 变一次动作一次） */
   const [fileMenuRequest, setFileMenuRequest] = useState(0)
   const [workspace, setWorkspace] = useState<Workspace | null>(null)
@@ -815,6 +820,8 @@ export default function App() {
   const closeRequestedRef = useRef(false)
   const closeGuardOpenRef = useRef(false)
   const settingsOpenRef = useRef(false)
+  const gitOpenRef = useRef(false)
+  gitOpenRef.current = gitOpen
   const railToggleRef = useRef<HTMLButtonElement | null>(null)
   /** 宿主文档模式：onUpdate 不再往 localStorage 写整篇正文（大文件会撑爆配额） */
   const hostModeRef = useRef(false)
@@ -4429,7 +4436,7 @@ export default function App() {
     }
     const generation = autoSaveGenerationRef.current
     if (pendingConfirmRef.current !== null || pendingSwitchRef.current !== null) return
-    if (closeRequestedRef.current || closeGuardOpenRef.current || settingsOpenRef.current) return
+    if (closeRequestedRef.current || closeGuardOpenRef.current || settingsOpenRef.current || gitOpenRef.current) return
     if (!dirtyRef.current) return
     // 新建后还没有任何基线（0 字节、没保存过）：首次手动保存前绝不自动写盘
     if (originalText === null && !hasSavedBaselineRef.current) return
@@ -4583,7 +4590,8 @@ export default function App() {
   }, [pendingSwitch, pendingConfirm, closeRequested, closeGuardOpen, settingsOpen])
 
   // 任一对开着：撤掉已排队的自动保存（用户正在做选择，别替他写盘）；全关掉还脏就重新排队
-  const saveBlockedByDialog = pendingSwitch !== null || pendingConfirm !== null || closeRequested || closeGuardOpen || settingsOpen
+  const saveBlockedByDialog =
+    pendingSwitch !== null || pendingConfirm !== null || closeRequested || closeGuardOpen || settingsOpen || gitOpen
   useEffect(() => {
     if (saveBlockedByDialog) {
       cancelAutoSaveRef.current()
@@ -4633,10 +4641,10 @@ export default function App() {
   // close-request 排队：其它模态或写回还没结束就先记下，结束后再弹
   useEffect(() => {
     if (!closeRequested || closeGuardOpen) return
-    if (pendingConfirm !== null || pendingSwitch !== null || saving || settingsOpen || shortcutsOpen) return
+    if (pendingConfirm !== null || pendingSwitch !== null || saving || settingsOpen || shortcutsOpen || gitOpen) return
     setCloseRequested(false)
     setCloseGuardOpen(true)
-  }, [closeRequested, closeGuardOpen, pendingConfirm, pendingSwitch, saving, settingsOpen, shortcutsOpen])
+  }, [closeRequested, closeGuardOpen, pendingConfirm, pendingSwitch, saving, settingsOpen, shortcutsOpen, gitOpen])
 
   // 浏览器关页：只在真的会丢改动时拦；自动保存排队/写回中不打扰
   useEffect(() => {
@@ -4938,6 +4946,7 @@ export default function App() {
   const appDialogOpen =
     settingsOpen ||
     shortcutsOpen ||
+    gitOpen ||
     globalSearch ||
     quickOpen ||
     pendingConfirm !== null ||
@@ -4957,6 +4966,7 @@ export default function App() {
       const dialogOpen =
         settingsOpen ||
         shortcutsOpen ||
+        gitOpen ||
         globalSearch ||
         quickOpen ||
         pendingConfirm !== null ||
@@ -5015,6 +5025,10 @@ export default function App() {
         }
         if (shortcutsOpen) {
           setShortcutsOpen(false)
+          return
+        }
+        if (gitOpen) {
+          setGitOpen(false)
           return
         }
         if (pendingConfirm !== null) {
@@ -5243,6 +5257,7 @@ export default function App() {
     findOpen,
     settingsOpen,
     shortcutsOpen,
+    gitOpen,
     globalSearch,
     closeGlobalSearch,
     quickOpen,
@@ -6029,6 +6044,7 @@ export default function App() {
           onSaveAs={() => saveAsCopyRef.current()}
           onOpenFile={() => void openSingleFile()}
           onOpenFolder={() => void openFolder()}
+          onGit={() => setGitOpen(true)}
           onFind={() => setFindOpen(true)}
           onExport={(kind) => (kind === 'print' ? window.print() : exportAs(kind))}
           view={{ diff: diffActive, focus: focusMode, typewriter: typewriterMode, source: sourceMode, preview: previewMode }}
@@ -7007,6 +7023,20 @@ export default function App() {
           }
         >
           <ShortcutsDialog open onClose={() => setShortcutsOpen(false)} />
+        </Suspense>
+      )}
+
+      {gitOpen && (
+        <Suspense
+          fallback={
+            <div className="overlay">
+              <div className="dialog" aria-busy="true">
+                <p>正在打开 Git…</p>
+              </div>
+            </div>
+          }
+        >
+          <GitDialog open onClose={() => setGitOpen(false)} hasUnsavedChanges={dirty || saving} />
         </Suspense>
       )}
     </div>

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
@@ -54,6 +55,16 @@ static class Program
     static readonly Dictionary<string, string> saveResults = new Dictionary<string, string>();
     static readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = 64 * 1024 * 1024 };
 
+    // issue #5：Git 由系统安装的 git 子进程完成。页面只能调用下方的固定动作，
+    // 仓库根路径与命令参数都留在宿主，不接收页面传来的路径、远程地址或任意参数。
+    // Sidelight 不打包、不下载、不安装 Git，也不保存凭据。
+    const int GitTimeoutMs = 30000;
+    const int MaxGitOutputBytes = 512 * 1024;
+    const int MaxGitDetailChars = 2400;
+    const int MaxGitMessageLength = 4096;
+    static string gitRepoRoot;
+    static int gitBusy;
+
     // 关窗三选一：await 页面 dirty 后问一次；closePending 防重入，5 s 无答案只保留窗口。
     static Form mainForm;
     static bool closeConfirmed;
@@ -86,6 +97,11 @@ static class Program
     [STAThread]
     static void Main(string[] args)
     {
+        if (args.Length >= 4 && args[0] == "--git-selftest")
+        {
+            RunGitSelfTest(args);
+            return;
+        }
         if (args.Length == 1 && args[0] == "--version")
         {
             Version v = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version;
@@ -780,6 +796,11 @@ static class Program
                 HandleOpenExternal(senderCore, msg);
                 return;
             }
+            if (type == "git-open-repo" || type == "git-status" || type == "git-commit" || type == "git-pull" || type == "git-push")
+            {
+                HandleGitMessage(senderCore, type, msg);
+                return;
+            }
             if (type != "save") return;
 
             string id = msg.ContainsKey("id") ? Convert.ToString(msg["id"]) : Guid.NewGuid().ToString("N");
@@ -860,6 +881,855 @@ static class Program
         msg["ok"] = ok;
         if (!ok) msg["error"] = error ?? "OPEN_FAILED";
         page.PostWebMessageAsJson(json.Serialize(msg));
+    }
+
+    // ---------- 本地 Git（issue #5）----------
+    // 安全边界：
+    // 1. 仓库来自系统文件夹选择器；页面之后只能发固定 type，不传仓库路径、远程地址或参数。
+    // 2. 只用 ProcessStartInfo 启动本机 Git，UseShellExecute=false，参数整组构造后逐项加引号，不经过 shell。
+    // 3. 只提供 status / add -A + commit -m / pull --ff-only / push；不 force、不 reset、不自动合并。
+    // 4. Sidelight 不打包、不下载、不安装 Git；不读写 token/密码，GIT_TERMINAL_PROMPT=0，认证交给系统 Git 凭据管理器。
+
+    class CapturedGitStream
+    {
+        public string Text = "";
+        public bool Truncated;
+    }
+
+    class GitProcessResult
+    {
+        public int ExitCode = -1;
+        public string Stdout = "";
+        public string Stderr = "";
+        public bool StdoutTruncated;
+        public bool StderrTruncated;
+        public bool TimedOut;
+        public bool NotFound;
+    }
+
+    static CapturedGitStream ReadGitStream(Stream stream, int limit)
+    {
+        byte[] captured = new byte[limit];
+        int length = 0;
+        bool truncated = false;
+        byte[] buffer = new byte[8192];
+        try
+        {
+            while (true)
+            {
+                int read = stream.Read(buffer, 0, buffer.Length);
+                if (read <= 0) break;
+                int space = limit - length;
+                if (space > 0)
+                {
+                    int take = Math.Min(space, read);
+                    Buffer.BlockCopy(buffer, 0, captured, length, take);
+                    length += take;
+                    if (take < read) truncated = true;
+                }
+                else
+                {
+                    truncated = true;
+                }
+            }
+        }
+        catch (IOException) { }
+        catch (ObjectDisposedException) { }
+        string text = Encoding.UTF8.GetString(captured, 0, length);
+        if (text.Length > 0 && text[0] == '\uFEFF') text = text.Substring(1);
+        CapturedGitStream result = new CapturedGitStream();
+        result.Text = text;
+        result.Truncated = truncated;
+        return result;
+    }
+
+    // Windows 参数引用（CommandLineToArgvW / C 运行时规则）：反斜杠只在引号前加倍，引号前加奇数个反斜杠。
+    // .NET Framework 没有 ArgumentList，但 ProcessStartInfo.Arguments 是直接交给 CreateProcess 的单个字符串。
+    static string QuoteWindowsArgument(string arg)
+    {
+        if (arg == null) arg = "";
+        StringBuilder sb = new StringBuilder();
+        sb.Append('"');
+        int backslashes = 0;
+        foreach (char ch in arg)
+        {
+            if (ch == '\\')
+            {
+                backslashes += 1;
+            }
+            else if (ch == '"')
+            {
+                sb.Append('\\', backslashes * 2 + 1);
+                sb.Append('"');
+                backslashes = 0;
+            }
+            else
+            {
+                if (backslashes > 0)
+                {
+                    sb.Append('\\', backslashes);
+                    backslashes = 0;
+                }
+                sb.Append(ch);
+            }
+        }
+        sb.Append('\\', backslashes * 2);
+        sb.Append('"');
+        return sb.ToString();
+    }
+
+    static string BuildWindowsArguments(string[] args)
+    {
+        StringBuilder sb = new StringBuilder();
+        if (args == null) return "";
+        for (int index = 0; index < args.Length; index++)
+        {
+            if (index > 0) sb.Append(' ');
+            sb.Append(QuoteWindowsArgument(args[index]));
+        }
+        return sb.ToString();
+    }
+
+    static void KillGitProcessTree(Process process)
+    {
+        int pid = -1;
+        try { pid = process.Id; } catch (Exception) { }
+        if (pid > 0)
+        {
+            try
+            {
+                ProcessStartInfo killInfo = new ProcessStartInfo(
+                    "taskkill.exe",
+                    "/PID " + pid.ToString(System.Globalization.CultureInfo.InvariantCulture) + " /T /F");
+                killInfo.UseShellExecute = false;
+                killInfo.CreateNoWindow = true;
+                killInfo.WindowStyle = ProcessWindowStyle.Hidden;
+                using (Process killer = Process.Start(killInfo))
+                {
+                    if (killer != null) killer.WaitForExit(3000);
+                }
+            }
+            catch (Exception) { }
+        }
+        try { if (!process.HasExited) process.Kill(); } catch (Exception) { }
+    }
+
+    static GitProcessResult RunGit(string workingDirectory, string[] args)
+    {
+        Process process = null;
+        string[] executableNames = new string[] { "git.exe", "git" };
+        foreach (string executableName in executableNames)
+        {
+            ProcessStartInfo info = new ProcessStartInfo();
+            info.FileName = executableName;
+            info.Arguments = BuildWindowsArguments(args);
+            info.WorkingDirectory = workingDirectory;
+            info.UseShellExecute = false;
+            info.CreateNoWindow = true;
+            info.RedirectStandardOutput = true;
+            info.RedirectStandardError = true;
+            info.EnvironmentVariables["GIT_TERMINAL_PROMPT"] = "0";
+            info.EnvironmentVariables["LC_ALL"] = "C";
+            info.EnvironmentVariables["LANG"] = "C";
+            Process candidate = new Process();
+            candidate.StartInfo = info;
+            try
+            {
+                candidate.Start();
+                process = candidate;
+                break;
+            }
+            catch (Win32Exception)
+            {
+                candidate.Dispose();
+            }
+        }
+        GitProcessResult result = new GitProcessResult();
+        if (process == null)
+        {
+            result.NotFound = true;
+            return result;
+        }
+        using (process)
+        {
+            Process running = process;
+            CapturedGitStream outCapture = new CapturedGitStream();
+            CapturedGitStream errCapture = new CapturedGitStream();
+            Task outTask = Task.Run(delegate
+            {
+                outCapture = ReadGitStream(running.StandardOutput.BaseStream, MaxGitOutputBytes);
+            });
+            Task errTask = Task.Run(delegate
+            {
+                errCapture = ReadGitStream(running.StandardError.BaseStream, MaxGitOutputBytes);
+            });
+            bool exited = process.WaitForExit(GitTimeoutMs);
+            if (!exited)
+            {
+                result.TimedOut = true;
+                KillGitProcessTree(process);
+                try { process.WaitForExit(3000); } catch (Exception) { }
+            }
+            try { Task.WaitAll(new Task[] { outTask, errTask }, 5000); } catch (AggregateException) { }
+            if (!exited)
+            {
+                try { exited = process.HasExited; } catch (Exception) { exited = false; }
+            }
+            if (exited || result.TimedOut)
+            {
+                try { result.ExitCode = process.ExitCode; } catch (Exception) { result.ExitCode = -1; }
+            }
+            result.Stdout = outCapture.Text;
+            result.Stderr = errCapture.Text;
+            result.StdoutTruncated = outCapture.Truncated;
+            result.StderrTruncated = errCapture.Truncated;
+        }
+        return result;
+    }
+
+    static string CombineGitOutput(GitProcessResult result)
+    {
+        string stdout = (result.Stdout ?? "").Trim();
+        string stderr = (result.Stderr ?? "").Trim();
+        if (stderr.Length == 0) return stdout;
+        if (stdout.Length == 0) return stderr;
+        return stderr + "\n" + stdout;
+    }
+
+    // 错误详情给用户看，但 URL 里嵌的 user:password/token 不能回显；仓库根绝对路径也不回给页面。
+    static string SanitizeGitDetail(string raw)
+    {
+        if (string.IsNullOrEmpty(raw)) return null;
+        string text = raw.Replace("\0", "").Replace("\r\n", "\n").Replace('\r', '\n').Trim();
+        if (text.Length == 0) return null;
+        text = System.Text.RegularExpressions.Regex.Replace(
+            text,
+            @"([A-Za-z][A-Za-z0-9+.-]*://)[^\s/@]+@",
+            "$1***@");
+        if (!string.IsNullOrEmpty(gitRepoRoot))
+        {
+            string root = gitRepoRoot.TrimEnd('\\', '/');
+            if (root.Length >= 3)
+            {
+                text = System.Text.RegularExpressions.Regex.Replace(
+                    text,
+                    System.Text.RegularExpressions.Regex.Escape(root),
+                    "<仓库>",
+                    System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                string slashRoot = root.Replace('\\', '/');
+                if (slashRoot != root)
+                {
+                    text = System.Text.RegularExpressions.Regex.Replace(
+                        text,
+                        System.Text.RegularExpressions.Regex.Escape(slashRoot),
+                        "<仓库>",
+                        System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                }
+            }
+        }
+        if (text.Length > MaxGitDetailChars)
+        {
+            text = text.Substring(0, MaxGitDetailChars) + "\n…";
+        }
+        return text;
+    }
+
+    static string GitRepoDisplayName(string root)
+    {
+        try
+        {
+            DirectoryInfo info = new DirectoryInfo(root);
+            if (!string.IsNullOrEmpty(info.Name) && info.Name != root && info.Name.IndexOf('\\') < 0 && info.Name.IndexOf('/') < 0)
+            {
+                return info.Name;
+            }
+        }
+        catch (Exception) { }
+        return "Git 仓库";
+    }
+
+    static bool ResolveGitRepo(string startDirectory, out string root, out string error, out string detail)
+    {
+        root = null;
+        error = null;
+        detail = null;
+        if (string.IsNullOrEmpty(startDirectory) || !Directory.Exists(startDirectory))
+        {
+            error = "NOT_A_REPO";
+            return false;
+        }
+        GitProcessResult result = RunGit(startDirectory, new string[] { "rev-parse", "--show-toplevel" });
+        if (result.NotFound) { error = "GIT_NOT_FOUND"; return false; }
+        if (result.TimedOut) { error = "TIMEOUT"; return false; }
+        if (result.ExitCode != 0 || result.StdoutTruncated)
+        {
+            error = result.StdoutTruncated ? "OUTPUT_TOO_LARGE" : "NOT_A_REPO";
+            detail = result.ExitCode != 0 ? CombineGitOutput(result) : null;
+            return false;
+        }
+        string raw = (result.Stdout ?? "").Trim();
+        if (raw.Length == 0)
+        {
+            error = "NOT_A_REPO";
+            return false;
+        }
+        try
+        {
+            string full = Path.GetFullPath(raw);
+            string pathRoot = Path.GetPathRoot(full);
+            if (!string.Equals(full, pathRoot, StringComparison.OrdinalIgnoreCase))
+            {
+                full = full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            }
+            if (!Directory.Exists(full))
+            {
+                error = "NOT_A_REPO";
+                return false;
+            }
+            root = full;
+            return true;
+        }
+        catch (Exception)
+        {
+            error = "NOT_A_REPO";
+            return false;
+        }
+    }
+
+    // `.sidelight/` 只写进 `.git/info/exclude`（用 git rev-parse --git-path 兼容 linked worktree），
+    // 不改用户 `.gitignore`。文件不存在就创建，已有一行等价规则就不重复追加。
+    static bool EnsureGitSidelightExcluded(string root, out string detail)
+    {
+        detail = null;
+        GitProcessResult result = RunGit(root, new string[] { "rev-parse", "--git-path", "info/exclude" });
+        if (result.NotFound) { detail = "未找到 Git。"; return false; }
+        if (result.TimedOut) { detail = "读取 .git/info/exclude 路径超时。"; return false; }
+        if (result.ExitCode != 0 || result.StdoutTruncated)
+        {
+            detail = CombineGitOutput(result);
+            return false;
+        }
+        string relative = (result.Stdout ?? "").Trim();
+        if (relative.Length == 0) { detail = "Git 没有返回 info/exclude 路径。"; return false; }
+        try
+        {
+            string excludePath = Path.IsPathRooted(relative) ? Path.GetFullPath(relative) : Path.GetFullPath(Path.Combine(root, relative));
+            string directory = Path.GetDirectoryName(excludePath);
+            if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
+            string existing = File.Exists(excludePath) ? File.ReadAllText(excludePath, Encoding.UTF8) : "";
+            string[] lines = existing.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
+            foreach (string line in lines)
+            {
+                string trimmed = line.Trim();
+                if (trimmed == ".sidelight/" || trimmed == ".sidelight" || trimmed == "/.sidelight/" || trimmed == "/.sidelight") return true;
+            }
+            string prefix = existing.Length > 0 && !existing.EndsWith("\n") ? "\n" : "";
+            File.AppendAllText(excludePath, prefix + ".sidelight/\n", new UTF8Encoding(false));
+            return true;
+        }
+        catch (Exception ex)
+        {
+            detail = "写入 .git/info/exclude 失败：" + ex.Message;
+            return false;
+        }
+    }
+
+    static string GitResultType(string requestType)
+    {
+        return requestType == "git-open-repo" ? "git-repo-result" : requestType + "-result";
+    }
+
+    static Dictionary<string, object> BuildGitReply(string id, string requestType, string error, string detail, Dictionary<string, object> extra)
+    {
+        Dictionary<string, object> reply = new Dictionary<string, object>();
+        reply["v"] = 1;
+        reply["type"] = GitResultType(requestType);
+        reply["id"] = id;
+        reply["ok"] = error == null;
+        if (error != null) reply["error"] = error;
+        string safeDetail = SanitizeGitDetail(detail);
+        if (!string.IsNullOrEmpty(safeDetail)) reply["detail"] = safeDetail;
+        if (extra != null)
+        {
+            foreach (KeyValuePair<string, object> pair in extra) reply[pair.Key] = pair.Value;
+        }
+        return reply;
+    }
+
+    static bool GitReplyOk(Dictionary<string, object> reply)
+    {
+        return reply != null && reply.ContainsKey("ok") && reply["ok"] is bool && (bool)reply["ok"];
+    }
+
+    static void LogGitReply(Dictionary<string, object> reply)
+    {
+        // 不记录提交信息、仓库路径或 git 原始错误，避免把私密内容写进宿主日志。
+        string error = reply != null && reply.ContainsKey("error") ? Convert.ToString(reply["error"]) : null;
+        Log("git reply ok=" + (GitReplyOk(reply) ? "true" : "false") + (string.IsNullOrEmpty(error) ? "" : " error=" + error));
+    }
+
+    static void PostGitReply(CoreWebView2 page, Dictionary<string, object> reply)
+    {
+        if (page == null || reply == null) return;
+        string payload = json.Serialize(reply);
+        Action send = delegate
+        {
+            try { page.PostWebMessageAsJson(payload); }
+            catch (Exception ex) { Log("git reply failed " + ex.GetType().Name); }
+        };
+        try
+        {
+            if (mainForm != null && mainForm.IsHandleCreated && mainForm.InvokeRequired)
+            {
+                mainForm.BeginInvoke(send);
+                return;
+            }
+        }
+        catch (Exception) { }
+        send();
+    }
+
+    static string GitMessageId(Dictionary<string, object> msg)
+    {
+        string rawId = msg != null && msg.ContainsKey("id") ? Convert.ToString(msg["id"]) : null;
+        if (string.IsNullOrEmpty(rawId) || rawId.Length > 128) return Guid.NewGuid().ToString("N");
+        return rawId;
+    }
+
+    static string PickGitRepository()
+    {
+        using (FolderBrowserDialog dialog = new FolderBrowserDialog())
+        {
+            dialog.Description = "选择 Git 仓库";
+            dialog.ShowNewFolderButton = false;
+            DialogResult answer = mainForm != null && mainForm.IsHandleCreated ? dialog.ShowDialog(mainForm) : dialog.ShowDialog();
+            return answer == DialogResult.OK ? dialog.SelectedPath : null;
+        }
+    }
+
+    static void HandleGitMessage(CoreWebView2 page, string type, Dictionary<string, object> msg)
+    {
+        string id = GitMessageId(msg);
+        if (Interlocked.CompareExchange(ref gitBusy, 1, 0) != 0)
+        {
+            PostGitReply(page, BuildGitReply(id, type, "BUSY", null, null));
+            return;
+        }
+        if (type == "git-open-repo")
+        {
+            try
+            {
+                string selected = PickGitRepository();
+                if (string.IsNullOrEmpty(selected))
+                {
+                    Dictionary<string, object> cancelled = BuildGitReply(id, type, "CANCELLED", null, null);
+                    LogGitReply(cancelled);
+                    PostGitReply(page, cancelled);
+                    return;
+                }
+                string root;
+                string error;
+                string detail;
+                if (!ResolveGitRepo(selected, out root, out error, out detail))
+                {
+                    Dictionary<string, object> failed = BuildGitReply(id, type, error, detail, null);
+                    LogGitReply(failed);
+                    PostGitReply(page, failed);
+                    return;
+                }
+                gitRepoRoot = root;
+                string excludeDetail;
+                // 打开时先尽力写；写失败不阻止浏览状态，但提交前会再次检查并以 EXCLUDE_FAILED 拦住。
+                if (!EnsureGitSidelightExcluded(root, out excludeDetail)) Log("git exclude write failed");
+                Dictionary<string, object> extra = new Dictionary<string, object>();
+                extra["repoName"] = GitRepoDisplayName(root);
+                Dictionary<string, object> okReply = BuildGitReply(id, type, null, null, extra);
+                LogGitReply(okReply);
+                PostGitReply(page, okReply);
+            }
+            catch (Exception ex)
+            {
+                Log("git open failed " + ex.GetType().Name);
+                PostGitReply(page, BuildGitReply(id, type, "GIT_FAILED", null, null));
+            }
+            finally
+            {
+                Interlocked.Exchange(ref gitBusy, 0);
+            }
+            return;
+        }
+        Task.Run(delegate
+        {
+            try
+            {
+                Dictionary<string, object> reply = ExecuteGitOperation(id, type, msg);
+                LogGitReply(reply);
+                PostGitReply(page, reply);
+            }
+            catch (Exception ex)
+            {
+                Log("git operation failed " + ex.GetType().Name);
+                PostGitReply(page, BuildGitReply(id, type, "GIT_FAILED", null, null));
+            }
+            finally
+            {
+                Interlocked.Exchange(ref gitBusy, 0);
+            }
+        });
+    }
+
+    static Dictionary<string, object> ExecuteGitOperation(string id, string type, Dictionary<string, object> msg)
+    {
+        string error = null;
+        string detail = null;
+        Dictionary<string, object> extra = null;
+        if (type == "git-status")
+        {
+            error = ReadGitStatus(out extra, out detail);
+        }
+        else if (type == "git-commit")
+        {
+            string message = null;
+            object rawMessage;
+            if (msg != null && msg.TryGetValue("message", out rawMessage)) message = rawMessage as string;
+            error = CommitGit(message, out detail, out extra);
+        }
+        else if (type == "git-pull")
+        {
+            error = PullGit(out detail);
+        }
+        else if (type == "git-push")
+        {
+            error = PushGit(out detail);
+        }
+        else
+        {
+            error = "GIT_FAILED";
+        }
+        return BuildGitReply(id, type, error, detail, extra);
+    }
+
+    static List<Dictionary<string, object>> ParseGitPorcelainStatus(
+        string output,
+        out string branch,
+        out string branchState,
+        out string upstream,
+        out int ahead,
+        out int behind)
+    {
+        branch = null;
+        branchState = "unknown";
+        upstream = null;
+        ahead = 0;
+        behind = 0;
+        List<Dictionary<string, object>> files = new List<Dictionary<string, object>>();
+        if (string.IsNullOrEmpty(output)) return files;
+        string[] fields = output.Split('\0');
+        int index = 0;
+        if (fields.Length > 0 && fields[0].StartsWith("## ", StringComparison.Ordinal))
+        {
+            string header = fields[0].Substring(3);
+            if (header.StartsWith("No commits yet on ", StringComparison.Ordinal))
+            {
+                branchState = "unborn";
+                branch = header.Substring("No commits yet on ".Length);
+            }
+            else if (header.StartsWith("Initial commit on ", StringComparison.Ordinal))
+            {
+                branchState = "unborn";
+                branch = header.Substring("Initial commit on ".Length);
+            }
+            else if (header.StartsWith("HEAD (no branch)", StringComparison.Ordinal))
+            {
+                branchState = "detached";
+            }
+            else
+            {
+                branchState = "branch";
+                string summary = header;
+                string tracking = "";
+                int infoStart = header.LastIndexOf(" [", StringComparison.Ordinal);
+                if (infoStart >= 0 && header.EndsWith("]", StringComparison.Ordinal))
+                {
+                    summary = header.Substring(0, infoStart);
+                    tracking = header.Substring(infoStart + 2, header.Length - infoStart - 3);
+                }
+                int dots = summary.IndexOf("...", StringComparison.Ordinal);
+                if (dots >= 0)
+                {
+                    branch = summary.Substring(0, dots);
+                    upstream = summary.Substring(dots + 3);
+                }
+                else
+                {
+                    branch = summary;
+                }
+                System.Text.RegularExpressions.Match aheadMatch =
+                    System.Text.RegularExpressions.Regex.Match(tracking, @"\bahead (\d+)");
+                if (aheadMatch.Success) int.TryParse(aheadMatch.Groups[1].Value, out ahead);
+                System.Text.RegularExpressions.Match behindMatch =
+                    System.Text.RegularExpressions.Regex.Match(tracking, @"\bbehind (\d+)");
+                if (behindMatch.Success) int.TryParse(behindMatch.Groups[1].Value, out behind);
+            }
+            index = 1;
+        }
+        while (index < fields.Length)
+        {
+            string entry = fields[index];
+            index += 1;
+            if (string.IsNullOrEmpty(entry)) continue;
+            if (entry.Length < 4 || entry[2] != ' ') continue;
+            string xy = entry.Substring(0, 2);
+            string path = entry.Substring(3);
+            string originalPath = null;
+            if (xy.IndexOf('R') >= 0 || xy.IndexOf('C') >= 0)
+            {
+                if (index < fields.Length) originalPath = fields[index];
+                index += 1;
+            }
+            Dictionary<string, object> file = new Dictionary<string, object>();
+            file["path"] = path;
+            file["status"] = xy;
+            if (!string.IsNullOrEmpty(originalPath)) file["originalPath"] = originalPath;
+            files.Add(file);
+        }
+        return files;
+    }
+
+    static string ReadGitStatus(out Dictionary<string, object> extra, out string detail)
+    {
+        extra = null;
+        detail = null;
+        if (string.IsNullOrEmpty(gitRepoRoot)) return "NO_REPO";
+        GitProcessResult result = RunGit(gitRepoRoot, new string[]
+        {
+            "status", "--porcelain=v1", "-z", "--branch", "--untracked-files=all"
+        });
+        if (result.NotFound) return "GIT_NOT_FOUND";
+        if (result.TimedOut) return "TIMEOUT";
+        if (result.StdoutTruncated) return "OUTPUT_TOO_LARGE";
+        if (result.ExitCode != 0)
+        {
+            detail = CombineGitOutput(result);
+            return "GIT_FAILED";
+        }
+        string branch;
+        string branchState;
+        string upstream;
+        int ahead;
+        int behind;
+        List<Dictionary<string, object>> files;
+        try
+        {
+            files = ParseGitPorcelainStatus(result.Stdout, out branch, out branchState, out upstream, out ahead, out behind);
+        }
+        catch (Exception)
+        {
+            return "GIT_FAILED";
+        }
+        extra = new Dictionary<string, object>();
+        extra["repoName"] = GitRepoDisplayName(gitRepoRoot);
+        extra["branch"] = branch;
+        extra["branchState"] = branchState;
+        if (!string.IsNullOrEmpty(upstream)) extra["upstream"] = upstream;
+        extra["ahead"] = ahead;
+        extra["behind"] = behind;
+        extra["files"] = files;
+        return null;
+    }
+
+    static string CommitGit(string rawMessage, out string detail, out Dictionary<string, object> extra)
+    {
+        detail = null;
+        extra = null;
+        if (string.IsNullOrEmpty(gitRepoRoot)) return "NO_REPO";
+        if (rawMessage == null) return "BAD_MESSAGE";
+        string message = rawMessage.Replace("\r\n", "\n").Replace('\r', '\n').Trim();
+        if (message.Length == 0) return "BAD_MESSAGE";
+        if (message.Length > MaxGitMessageLength) return "BAD_MESSAGE";
+        if (message.IndexOf('\0') >= 0) return "BAD_MESSAGE";
+
+        string excludeDetail;
+        if (!EnsureGitSidelightExcluded(gitRepoRoot, out excludeDetail))
+        {
+            detail = excludeDetail;
+            return "EXCLUDE_FAILED";
+        }
+
+        // 已跟踪的 `.sidelight` 不受 info/exclude 约束。先检查并在暂存之前拒绝，避免把缓存带进提交。
+        GitProcessResult tracked = RunGit(gitRepoRoot, new string[] { "ls-files", "--", ".sidelight" });
+        if (tracked.NotFound) return "GIT_NOT_FOUND";
+        if (tracked.TimedOut) return "TIMEOUT";
+        if (tracked.StdoutTruncated) return "OUTPUT_TOO_LARGE";
+        if (tracked.ExitCode != 0)
+        {
+            detail = CombineGitOutput(tracked);
+            return "GIT_FAILED";
+        }
+        if (!string.IsNullOrEmpty((tracked.Stdout ?? "").Trim())) return "SIDELIGHT_TRACKED";
+
+        GitProcessResult add = RunGit(gitRepoRoot, new string[] { "add", "-A" });
+        if (add.NotFound) return "GIT_NOT_FOUND";
+        if (add.TimedOut) return "TIMEOUT";
+        if (add.ExitCode != 0)
+        {
+            detail = CombineGitOutput(add);
+            return "ADD_FAILED";
+        }
+
+        GitProcessResult commit = RunGit(gitRepoRoot, new string[] { "commit", "-m", message });
+        if (commit.NotFound) return "GIT_NOT_FOUND";
+        if (commit.TimedOut) return "TIMEOUT";
+        if (commit.ExitCode != 0)
+        {
+            string output = CombineGitOutput(commit);
+            string lower = output.ToLowerInvariant();
+            if (lower.Contains("nothing to commit") || lower.Contains("nothing added to commit") || lower.Contains("no changes added to commit"))
+            {
+                return "NOTHING_TO_COMMIT";
+            }
+            detail = output;
+            return "COMMIT_FAILED";
+        }
+        return null;
+    }
+
+    static bool ContainsAny(string haystack, string[] needles)
+    {
+        foreach (string needle in needles)
+        {
+            if (haystack.Contains(needle)) return true;
+        }
+        return false;
+    }
+
+    static string ClassifyRemoteFailure(string output, bool pull)
+    {
+        string lower = (output ?? "").ToLowerInvariant();
+        if (ContainsAny(lower, new string[] {
+            "could not read username", "could not read password", "terminal prompts disabled",
+            "authentication failed", "permission denied", "host key verification failed"
+        }))
+        {
+            return "AUTH_FAILED";
+        }
+        if (ContainsAny(lower, new string[] {
+            "could not resolve host", "unable to access", "failed to connect", "could not read from remote repository",
+            "connection timed out", "network is unreachable", "could not resolve hostname"
+        }))
+        {
+            return "NETWORK_FAILED";
+        }
+        if (pull)
+        {
+            if (ContainsAny(lower, new string[] {
+                "not possible to fast-forward", "divergent branches", "need to specify how to reconcile",
+                "cannot fast-forward", "would be overwritten by merge", "overwritten by merge"
+            }))
+            {
+                return "FF_ONLY_FAILED";
+            }
+            if (ContainsAny(lower, new string[] {
+                "no tracking information", "there is no tracking information for the current branch",
+                "no upstream configured", "you are not currently on a branch"
+            }))
+            {
+                return "NO_UPSTREAM";
+            }
+            return "PULL_FAILED";
+        }
+        if (ContainsAny(lower, new string[] {
+            "no configured push destination", "no remote repository specified", "does not appear to be a git repository"
+        }))
+        {
+            return "NO_REMOTE";
+        }
+        if (ContainsAny(lower, new string[] {
+            "has no upstream branch", "no upstream configured", "no upstream branch", "you are not currently on a branch"
+        }))
+        {
+            return "NO_UPSTREAM";
+        }
+        if (ContainsAny(lower, new string[] { "[rejected]", "non-fast-forward", "fetch first", "updates were rejected" }))
+        {
+            return "PUSH_REJECTED";
+        }
+        return "PUSH_FAILED";
+    }
+
+    static string PullGit(out string detail)
+    {
+        detail = null;
+        if (string.IsNullOrEmpty(gitRepoRoot)) return "NO_REPO";
+        GitProcessResult result = RunGit(gitRepoRoot, new string[] { "pull", "--ff-only" });
+        if (result.NotFound) return "GIT_NOT_FOUND";
+        if (result.TimedOut) return "TIMEOUT";
+        if (result.ExitCode == 0) return null;
+        string output = CombineGitOutput(result);
+        detail = output;
+        return ClassifyRemoteFailure(output, true);
+    }
+
+    static string PushGit(out string detail)
+    {
+        detail = null;
+        if (string.IsNullOrEmpty(gitRepoRoot)) return "NO_REPO";
+        GitProcessResult result = RunGit(gitRepoRoot, new string[] { "push" });
+        if (result.NotFound) return "GIT_NOT_FOUND";
+        if (result.TimedOut) return "TIMEOUT";
+        if (result.ExitCode == 0) return null;
+        string output = CombineGitOutput(result);
+        detail = output;
+        return ClassifyRemoteFailure(output, false);
+    }
+
+    // 仅命令行验收入口，不接页面消息：`Sidelight.exe --git-selftest <repo> <status|commit|pull|push> <out.json> [message]`。
+    // 复用上面的生产函数，便于用临时仓库验证固定参数、输出解析、无远程失败路径与提交排除规则。
+    static void RunGitSelfTest(string[] args)
+    {
+        string repo = args[1];
+        string action = args[2];
+        string outPath = args[3];
+        string[] allowed = new string[] { "status", "commit", "pull", "push" };
+        bool allowedAction = false;
+        foreach (string candidate in allowed)
+        {
+            if (action == candidate) allowedAction = true;
+        }
+        string type = allowedAction ? "git-" + action : "git-status";
+        Dictionary<string, object> reply = null;
+        if (!allowedAction)
+        {
+            reply = BuildGitReply("selftest", type, "BAD_REQUEST", null, null);
+        }
+        else
+        {
+            string root;
+            string error;
+            string detail;
+            if (!ResolveGitRepo(repo, out root, out error, out detail))
+            {
+                reply = BuildGitReply("selftest", type, error, detail, null);
+            }
+            else
+            {
+                gitRepoRoot = root;
+                string excludeDetail;
+                EnsureGitSidelightExcluded(root, out excludeDetail);
+                Dictionary<string, object> msg = new Dictionary<string, object>();
+                if (action == "commit") msg["message"] = args.Length > 4 ? args[4] : null;
+                reply = ExecuteGitOperation("selftest", type, msg);
+            }
+        }
+        try
+        {
+            File.WriteAllText(outPath, json.Serialize(reply), new UTF8Encoding(false));
+        }
+        catch (Exception)
+        {
+            Environment.Exit(1);
+        }
+        Environment.Exit(GitReplyOk(reply) ? 0 : 1);
     }
 
     static string SaveDocument(string id, string text)

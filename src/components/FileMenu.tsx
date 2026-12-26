@@ -15,6 +15,8 @@ type Props = {
   onSaveAs: () => void
   onOpenFile: () => void
   onOpenFolder: () => void
+  /** issue #5：打开独立 Git 对话框（懒加载，不进右栏） */
+  onGit: () => void
   onFind: () => void
   onExport: (kind: 'html' | 'markdown' | 'text' | 'print') => void
   view: ViewState
@@ -37,12 +39,13 @@ type Props = {
   openGroup?: { token: number; group: 'export' } | null
 }
 
-const ITEMS: Array<{ label: string; keys: string; action: 'new' | 'rename' | 'saveAs' | 'openFile' | 'openFolder' | 'find' }> = [
+const ITEMS: Array<{ label: string; keys: string; action: 'new' | 'rename' | 'saveAs' | 'openFile' | 'openFolder' | 'git' | 'find' }> = [
   { label: '新建', keys: 'Ctrl+Alt+N', action: 'new' },
   { label: '重命名文档…', keys: '', action: 'rename' },
   { label: '另存为…', keys: 'Ctrl+Alt+S', action: 'saveAs' },
   { label: '打开文件…', keys: 'Ctrl+Alt+O', action: 'openFile' },
   { label: '打开文件夹…', keys: 'Ctrl+Alt+Shift+O', action: 'openFolder' },
+  { label: 'Git…', keys: '', action: 'git' },
   { label: '查找替换…', keys: 'Ctrl+F', action: 'find' },
 ]
 
@@ -74,6 +77,7 @@ export function FileMenu({
   onSaveAs,
   onOpenFile,
   onOpenFolder,
+  onGit,
   onFind,
   onExport,
   view,
@@ -149,6 +153,12 @@ export function FileMenu({
       // 菜单关掉但焦点留给顶栏的新输入框：closeTo('trigger') 的 rAF 会把焦点抢回去
       onRename()
       setOpen(false)
+      return
+    }
+    if (action === 'git') {
+      // 菜单项会随 setOpen(false) 卸载；不要再用 closeTo 的 rAF 抢 GitDialog 的初始焦点
+      setOpen(false)
+      onGit()
       return
     }
     if (action === 'saveAs') onSaveAs()
