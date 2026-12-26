@@ -97,6 +97,8 @@ import { eqDelimiterReveal, mathReveal } from './lib/mathReveal.ts'
 import { SidelightBlockMath, SidelightInlineMath, enterMathEdit } from './lib/mathNodeView.ts'
 import { SidelightCodeBlock } from './lib/codeBlockLang.ts'
 import { hasTocSource } from './lib/toc.ts'
+import { createHeadingMarks, headingMarksKey, planHeadingNumberWrites } from './lib/headingMarks.ts'
+import { normalizeHeadingTemplate } from './lib/headingNumbers.ts'
 import { findAll, type Match } from './lib/find.ts'
 import { replaceNoticeText } from './lib/findBarState.ts'
 import type { SearchHit } from './lib/globalSearch.ts'
@@ -1169,6 +1171,15 @@ export default function App() {
     [],
   )
 
+  // issue #4：标题级别标记与自动编号（只挂视图装饰，不改 schema / 序列化）。
+  // 设置走 ref：改设置不重建编辑器（否则丢撤销栈），由下面的 effect 派 refresh meta 让插件重算装饰。
+  const headingOptionsRef = useRef({
+    showLevels: settings.showHeadingLevels,
+    numbering: settings.headingNumbering,
+    template: settings.headingNumberTemplate,
+  })
+  const headingMarksExtension = useMemo(() => createHeadingMarks(() => headingOptionsRef.current), [])
+
   // 快捷行内语法（第 55 轮 B-101）同理：三个 mark 常驻 schema，开关只改解析与输入规则，不重建编辑器。
   // 已经打开的文档不重排；下一次解析（打开/拖入文档）或下一次手打（第 84 轮 B-214）才按当前开关决定认不认 `==a==`。
   const inlineSyntaxRef = useRef(settings.inlineSyntax)
@@ -1226,6 +1237,8 @@ export default function App() {
       AnnotationDecorations,
       MermaidPreview,
       tocExtension,
+      // issue #4：标题 H1–H6 标记 + 可选自动编号；纯装饰，不进 Markdown / 复制 / 序列化
+      headingMarksExtension,
       shortcutExtension,
       smartTypingExtension,
       MathInputRules.configure({
@@ -1465,6 +1478,20 @@ export default function App() {
       requestAnimationFrame(() => typewriterRef.current())
     },
   })
+
+  // issue #4：设置里的标题显示改了 → 更新 ref（插件每次 apply 现读），再派一条 refresh meta 让插件重算装饰。
+  // 不用 addToHistory / docChanged 的事务不置脏；签名没变时 apply 只回上一个 state，不白扫文档。
+  useEffect(() => {
+    headingOptionsRef.current = {
+      showLevels: settings.showHeadingLevels,
+      numbering: settings.headingNumbering,
+      template: settings.headingNumberTemplate,
+    }
+    if (!editor || editor.isDestroyed) return
+    editor.view.dispatch(
+      editor.state.tr.setMeta(headingMarksKey, { refresh: true }).setMeta('addToHistory', false),
+    )
+  }, [editor, settings.showHeadingLevels, settings.headingNumbering, settings.headingNumberTemplate])
 
   // setContent 走 markdown 时会先转 HTML，行内 HTML 标签会被吞掉；先自己解析成 JSON 再设置。
   // 载入文档不进撤销栈，否则 Ctrl+Z 会把上一篇的正文拉回来。
@@ -5280,7 +5307,13 @@ export default function App() {
   }, [menuOpen])
 
   const commitSettings = useCallback((next: Settings) => {
-    const safe = { ...next, fontSize: clampFontSize(next.fontSize), keybindings: resolveKeybindings(next.keybindings) }
+    const safe = {
+      ...next,
+      fontSize: clampFontSize(next.fontSize),
+      keybindings: resolveKeybindings(next.keybindings),
+      // issue #4：模板非法（空串 / 未知占位符 / 超长）保存时回退默认模板
+      headingNumberTemplate: normalizeHeadingTemplate(next.headingNumberTemplate),
+    }
     setSettings(safe)
     saveSettings(safe)
     setSettingsOpen(false)
@@ -5666,12 +5699,24 @@ export default function App() {
         if (kind === 'html') {
           const bodyHtml = editor.getHTML()
           // 第 76 轮 B-134：目录是 Decoration.widget，getHTML() 里没有；按文档重建目录与锚点
+          // issue #4：编号开关打开时，正文标题、目录条目与 HTML 导出用同一套计数器；不改 Markdown
+          const headingTemplate = settings.headingNumbering
+            ? normalizeHeadingTemplate(settings.headingNumberTemplate)
+            : undefined
           const html = buildHtmlDocument({
             title: docName,
-            bodyHtml: applyExportTocHtml(bodyHtml, buildExportToc(editor.state.doc, originalText)),
+            bodyHtml: applyExportTocHtml(
+              bodyHtml,
+              buildExportToc(
+                editor.state.doc,
+                originalText,
+                headingTemplate === undefined ? undefined : { headingTemplate },
+              ),
+            ),
             fontSize: settings.fontSize,
             frontmatter: frontmatterRef.current,
             footnotes: footnotesRef.current,
+            headingTemplate,
           })
           const name = exportName(docName, 'html')
           saveBlob(name, html, 'text/html;charset=utf-8')
@@ -5692,8 +5737,60 @@ export default function App() {
         setNotice({ text: `导出失败：${reasonOf(error)}。改动还在，可以再试一次。`, kind: 'error' })
       }
     },
-    [editor, docName, currentMarkdown, settings.fontSize, saveBlob, show, sourceMode, applySource, originalText],
+    [
+      editor,
+      docName,
+      currentMarkdown,
+      settings.fontSize,
+      settings.headingNumbering,
+      settings.headingNumberTemplate,
+      saveBlob,
+      show,
+      sourceMode,
+      applySource,
+      originalText,
+    ],
   )
+
+  /**
+   * issue #4：显式「把标题编号写入正文」——用户从文件菜单主动执行，默认不自动跑。
+   * 一个事务从后往前插入「编号 + 空格」，一次 Ctrl+Z 全撤；已经以同编号开头的标题跳过，
+   * 重复执行不会叠加。写完把自动编号显示关掉，避免视图装饰与正文里的编号同时显示两遍。
+   */
+  const writeHeadingNumbers = useCallback(() => {
+    if (!editor) return
+    if (viewMode !== 'edit') {
+      show('先回到编辑视图，再写入标题编号。')
+      return
+    }
+    const plan = planHeadingNumberWrites(editor.state.doc, settings.headingNumberTemplate)
+    if (plan.total === 0) {
+      show('这篇没有标题，未写入编号。')
+      return
+    }
+    if (plan.writes.length === 0) {
+      show('标题已经带编号，未重复写入。')
+      return
+    }
+    const transaction = editor.state.tr
+    for (let index = plan.writes.length - 1; index >= 0; index -= 1) {
+      const { pos, prefix } = plan.writes[index]
+      // 插纯文字节点（不带标题开头已有的加粗等 marks）
+      transaction.insert(pos, editor.schema.text(prefix))
+    }
+    // 单独一步撤销：不与之前的打字合并
+    closeHistory(transaction)
+    editor.view.dispatch(transaction)
+    editor.commands.focus()
+    if (settings.headingNumbering) {
+      const next = { ...settings, headingNumbering: false }
+      setSettings(next)
+      saveSettings(next)
+      show(`已把标题编号写入正文（${plan.writes.length} 处，可撤销）；已关闭自动编号显示，避免重复。`)
+    } else {
+      show(`已把标题编号写入正文（${plan.writes.length} 处，可撤销）。`)
+    }
+  }, [editor, viewMode, settings, show])
 
   const insertImageFile = useCallback(
     async (file: File) => {
@@ -5939,6 +6036,7 @@ export default function App() {
           onToggleView={toggleViewFromMenu}
           onShortcuts={() => setShortcutsOpen(true)}
           onSettings={() => setSettingsOpen(true)}
+          onWriteHeadingNumbers={writeHeadingNumbers}
           keybindings={settings.keybindings}
           recent={recent.kind === 'no-host' ? null : recent}
           recentDisabledId={recentStaleId}
@@ -6418,6 +6516,8 @@ export default function App() {
                   frontmatter={frontmatter}
                   footnotes={footnotes}
                   tocActive={editor ? hasTocSource(editor.state.doc, rawTextRef.current) : false}
+                  headingNumbering={settings.headingNumbering}
+                  headingTemplate={settings.headingNumberTemplate}
                 />
               )
             })()

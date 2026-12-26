@@ -23,6 +23,8 @@ type Props = {
   onToggleView: (id: ViewId) => void
   onShortcuts: () => void
   onSettings: () => void
+  /** issue #4：把当前算出的标题编号写进正文开头（显式执行、可撤销、重复执行不叠加；默认不自动跑） */
+  onWriteHeadingNumbers: () => void
   /** 8 条可改命令的当前键位：菜单里的键位提示跟着设置走（第 89 轮 B-107） */
   keybindings: Keybindings
   /** 最近打开：no-host 由 App 传 null，整段不渲染 */
@@ -63,7 +65,7 @@ const VIEWS: Array<{ label: string; id: ViewId; keys: string }> = [
 const ariaKeys = (keys: string) => keys.replace('Ctrl', 'Control')
 
 /**
- * 顶栏「文件 ▾」：菜单分文件 / 导出 / 视图 / 帮助四组，方向键在组内走，Tab 关闭，
+ * 顶栏「文件 ▾」：菜单分文件 / 导出 / 视图 / 标题 / 帮助五组，方向键在组内走，Tab 关闭，
  * 动作后焦点按动作归还（新建回正文，其余回触发器）。Esc 关闭并把焦点还给按钮。
  */
 export function FileMenu({
@@ -79,6 +81,7 @@ export function FileMenu({
   onToggleView,
   onShortcuts,
   onSettings,
+  onWriteHeadingNumbers,
   keybindings,
   recent,
   recentDisabledId,
@@ -274,6 +277,21 @@ export function FileMenu({
               </button>
             )
           })}
+
+          <div className="menu-separator" role="separator" />
+          <div className="menu-section-title" role="presentation">
+            标题
+          </div>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              onWriteHeadingNumbers()
+              closeTo(editView ? 'editor' : 'trigger')
+            }}
+          >
+            <span>把标题编号写入正文</span>
+          </button>
 
           <div className="menu-separator" role="separator" />
           <div className="menu-section-title" role="presentation">

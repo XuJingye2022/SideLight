@@ -10,6 +10,7 @@ import {
 import { DEFAULT_USER_PROMPT } from '../lib/prompt.ts'
 import { nextRadioIndex, rovingTabIndex } from '../lib/radioGroup.ts'
 import { MAX_FONT_SIZE, MIN_FONT_SIZE, type Settings } from '../lib/settings.ts'
+import { DEFAULT_HEADING_TEMPLATE, MAX_HEADING_TEMPLATE_LENGTH, isValidHeadingTemplate } from '../lib/headingNumbers.ts'
 import { BUILTIN_THEMES, type ThemeChoice } from '../lib/themes.ts'
 import { useDialogFocus } from './useDialogFocus.ts'
 
@@ -94,6 +95,7 @@ export function SettingsDialog({ open, settings, onSave, onClose, onShowShortcut
   }
 
   const selectedTheme = THEME_CHOICES.findIndex((choice) => choice.value === draft.theme)
+  const headingTemplateValid = isValidHeadingTemplate(draft.headingNumberTemplate)
   // 改选与预览合成一条路径：键盘与鼠标走同一处，取消时 App 仍按已保存主题还原
   const chooseTheme = (value: ThemeChoice) => {
     update({ theme: value })
@@ -186,6 +188,55 @@ export function SettingsDialog({ open, settings, onSave, onClose, onShowShortcut
             onChange={(event) => update({ fontSize: Number(event.target.value) })}
           />
         </label>
+
+        {/* issue #4：标题级别标记与自动编号（只是视图 / 输出装饰，不写进 Markdown）；默认闭合，沿用分节折叠 */}
+        <details className="settings-group">
+          <summary>标题与编号</summary>
+          <label className="field field-check">
+            <input
+              type="checkbox"
+              checked={draft.showHeadingLevels}
+              onChange={(event) => update({ showHeadingLevels: event.target.checked })}
+            />
+            <span>在标题左侧显示 H1–H6 级别标记</span>
+          </label>
+          <p className="field-hint">
+            标记只画在编辑视图的页边（缩进槽），不写进 Markdown。窄窗和打印时不显示标记，标题样式不变。
+          </p>
+
+          <label className="field field-check">
+            <input
+              type="checkbox"
+              checked={draft.headingNumbering}
+              onChange={(event) => update({ headingNumbering: event.target.checked })}
+            />
+            <span>标题自动编号</span>
+          </label>
+          <p className="field-hint">
+            按文档里的标题顺序计算，默认关。编号只出现在编辑视图、预览和 HTML 导出里，不改源 Markdown。
+          </p>
+
+          <label className="field">
+            <span>编号模板</span>
+            <input
+              value={draft.headingNumberTemplate}
+              maxLength={MAX_HEADING_TEMPLATE_LENGTH}
+              spellCheck={false}
+              placeholder={DEFAULT_HEADING_TEMPLATE}
+              aria-invalid={!headingTemplateValid}
+              aria-describedby="heading-template-hint"
+              onChange={(event) => update({ headingNumberTemplate: event.target.value })}
+            />
+            <span className="field-hint" id="heading-template-hint" role="status">
+              {headingTemplateValid
+                ? `用 {1}–{6} 代表各级编号，可加普通文字，最多 ${MAX_HEADING_TEMPLATE_LENGTH} 个字符。高于当前级别的占位符和多余的分隔符会自动省略；默认模板下 H1 显示 1，H2 显示 1.1。`
+                : `模板不合法：只能写 {1}–{6} 占位符和普通文字，至少一个占位符，最多 ${MAX_HEADING_TEMPLATE_LENGTH} 个字符。保存时会改回默认模板。`}
+            </span>
+          </label>
+          <p className="field-hint">
+            想把编号永久写进文字，用「文件 → 把标题编号写入正文」；那是单独一步，可撤销。
+          </p>
+        </details>
 
         {/* 第 89 轮 B-107：8 条命令可改键；其余键位固定。默认闭合，不把面板撑长 */}
         <details className="settings-group">

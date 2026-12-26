@@ -2,6 +2,7 @@ import { DEFAULT_KEYBINDINGS, resolveKeybindings, type Keybindings } from './key
 import { DEFAULT_USER_PROMPT } from './prompt.ts'
 import type { SearchProvider } from './search.ts'
 import { isThemeChoice, type ThemeChoice } from './themes.ts'
+import { DEFAULT_HEADING_TEMPLATE, normalizeHeadingTemplate } from './headingNumbers.ts'
 
 /** 三档模式 + 内置主题 id（清单在 themes.ts） */
 export type ThemeMode = ThemeChoice
@@ -33,6 +34,12 @@ export type Settings = {
   keybindings: Keybindings
   /** 左栏宽度，像素（第 146 轮 B1）：拖宽后记忆，收起时仍是 44px 不读这个值 */
   sidebarWidth: number
+  /** issue #4：编辑视图里每个标题左侧显示 H1–H6 级别标记（默认开；只是视图装饰，不写进 Markdown） */
+  showHeadingLevels: boolean
+  /** issue #4：编辑视图 / 预览 / HTML 导出里给标题加自动编号（默认关；不改源 Markdown） */
+  headingNumbering: boolean
+  /** issue #4：编号模板（`{1}`–`{6}` 占位符与普通文字，≤40 字符；非法值回退默认模板） */
+  headingNumberTemplate: string
   /** 设置结构版本：用来区分「旧存档的默认值」与「用户显式选择」，见 SETTINGS_VERSION */
   settingsVersion: number
 }
@@ -79,6 +86,10 @@ export const DEFAULT_SETTINGS: Settings = {
   keybindings: { ...DEFAULT_KEYBINDINGS },
   // 第 146 轮 B1：左栏默认 218（旧存档缺这个键也读成 218，不升 SETTINGS_VERSION）
   sidebarWidth: DEFAULT_SIDEBAR_WIDTH,
+  // issue #4：级别标记默认开、自动编号默认关；旧存档缺键走这两个默认，不升 SETTINGS_VERSION
+  showHeadingLevels: true,
+  headingNumbering: false,
+  headingNumberTemplate: DEFAULT_HEADING_TEMPLATE,
   settingsVersion: SETTINGS_VERSION,
 }
 
@@ -156,6 +167,11 @@ export function loadSettings(): Settings {
       keybindings: resolveKeybindings(parsed.keybindings),
       // 第 146 轮 B1：旧存档没有这个键 → 218；越界（用户改过 localStorage）夹进 200–480
       sidebarWidth: clampSidebarWidth(parsed.sidebarWidth ?? DEFAULT_SETTINGS.sidebarWidth),
+      // issue #4：缺键按默认（级别显示开、编号关）；非布尔真值不算打开编号
+      showHeadingLevels: parsed.showHeadingLevels !== false,
+      headingNumbering: parsed.headingNumbering === true,
+      // issue #4：缺键 / 非字符串 / 空串 / 非法占位符 / 超长 → 默认模板
+      headingNumberTemplate: normalizeHeadingTemplate(parsed.headingNumberTemplate ?? DEFAULT_SETTINGS.headingNumberTemplate),
       // 读出来就带当前版本：下次 save 落盘即是已迁移的形状
       settingsVersion: SETTINGS_VERSION,
     }

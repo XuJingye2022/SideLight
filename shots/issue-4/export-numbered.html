@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>未命名</title>
+<style>
+  :root { --export-size: 17px; }
+  body { font-family: "Source Han Serif SC", "Noto Serif SC", "Songti SC", Georgia, serif; }
+
+  :root { color-scheme: light dark; }
+  body {
+    margin: 0 auto;
+    max-width: 42rem;
+    padding: 56px 24px 120px;
+    font-family: inherit;
+    font-size: var(--export-size, 17px);
+    line-height: 1.9;
+    color: #1d2023;
+    background: #fffdf8;
+    -webkit-font-smoothing: antialiased;
+  }
+  h1, h2, h3, h4 { line-height: 1.4; margin: 1.6em 0 0.6em; }
+  h1 { font-size: 1.8em; }
+  h2 { font-size: 1.35em; }
+  h3 { font-size: 1.12em; }
+  p { margin: 0 0 1em; }
+  ul, ol { padding-left: 1.4em; margin: 0 0 1em; }
+  blockquote {
+    margin: 1.2em 0;
+    padding: 2px 0 2px 16px;
+    border-left: 2px solid #2b6d64;
+    color: #565c61;
+  }
+  code {
+    font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
+    font-size: 0.88em;
+    background: #e8f0ed;
+    padding: 0.12em 0.36em;
+    border-radius: 4px;
+  }
+  pre {
+    padding: 14px 16px;
+    border: 1px solid #e4dfd4;
+    border-radius: 8px;
+    overflow-x: auto;
+    font-size: 0.86em;
+    line-height: 1.7;
+  }
+  pre code { background: none; padding: 0; }
+  table { border-collapse: collapse; width: 100%; margin: 1.2em 0; font-size: 0.9em; }
+  th, td { border: 1px solid #e4dfd4; padding: 6px 10px; text-align: left; vertical-align: top; }
+  th { background: #e8f0ed; }
+  th > p, td > p { margin: 0; }
+  img { max-width: 100%; border-radius: 8px; }
+  hr { border: 0; border-top: 1px solid #e4dfd4; margin: 2em 0; }
+  a { color: #2b6d64; }
+  input[type="checkbox"] { accent-color: #2b6d64; }
+  pre.frontmatter {
+    margin: 0 0 2em;
+    padding: 10px 12px;
+    border-left: 3px solid #e4dfd4;
+    background: transparent;
+    color: #8b9096;
+    font-size: 0.78em;
+    line-height: 1.6;
+  }
+  section.footnotes {
+    margin-top: 3em;
+    padding-top: 1em;
+    border-top: 1px solid #e4dfd4;
+    font-size: 0.86em;
+    color: #565c61;
+  }
+  section.footnotes h2 { font-size: 0.9em; letter-spacing: 0.1em; color: #8b9096; }
+  section.footnotes ol { padding-left: 1.4em; }
+  nav.sl-toc {
+    margin: 1.4em 0;
+    padding: 10px 14px;
+    border: 1px solid #e4dfd4;
+    border-radius: 8px;
+    font-size: 0.92em;
+    line-height: 1.7;
+  }
+  nav.sl-toc a.sl-toc-item {
+    display: block;
+    padding: 2px 0;
+    color: #2b6d64;
+    text-decoration: none;
+  }
+  nav.sl-toc a.sl-toc-item[data-level="2"] { padding-left: 1.4em; }
+  nav.sl-toc a.sl-toc-item[data-level="3"] { padding-left: 2.4em; }
+  nav.sl-toc a.sl-toc-item[data-level="4"],
+  nav.sl-toc a.sl-toc-item[data-level="5"],
+  nav.sl-toc a.sl-toc-item[data-level="6"] { padding-left: 3.4em; }
+  /* issue #4：标题自动编号（只在传了 headingTemplate 时输出）。颜色与屏幕的 --ink-faint 一致：
+     浅色 #666c72 / 深色 #9aa0a6 / 打印回 #666c72；数字等宽，与标题文字之间留一个空格。 */
+  .sl-hnumber {
+    color: #666c72;
+    font-weight: 500;
+    font-size: 0.9em;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: 0;
+    margin-right: 0.12em;
+  }
+  /* 第 86 轮 B-216：快捷行内语法的三个 mark。编辑视图的样式在 styles.css 的
+     .doc-body .sl-eq / .sl-sup / .sl-sub，这里是与之一致的自包含副本：
+     ==高亮== 用 app 的 --mark-bg 浅色值，^上标^ / ~下标~ 的五项与屏幕上相同。 */
+  .sl-eq {
+    background: #f0e0bd;
+    padding: 0 1px;
+    border-radius: 2px;
+  }
+  .sl-sup {
+    font-size: 0.75em;
+    line-height: 0;
+    position: relative;
+    vertical-align: baseline;
+    top: -0.5em;
+  }
+  .sl-sub {
+    font-size: 0.75em;
+    line-height: 0;
+    position: relative;
+    vertical-align: baseline;
+    bottom: -0.25em;
+  }
+  @media (prefers-color-scheme: dark) {
+    body { color: #e9e6e0; background: #15171a; }
+    code { background: #22302e; }
+    pre, th, td, hr { border-color: #2a2e33; }
+    th { background: #22302e; }
+    blockquote { color: #a8adaf; }
+    nav.sl-toc { border-color: #2a2e33; }
+    nav.sl-toc a.sl-toc-item { color: #8ec5bb; }
+    .sl-eq { background: #453618; }
+    .sl-hnumber { color: #9aa0a6; }
+  }
+  @media print {
+    :root { color-scheme: light; }
+    body { color: #1d2023; background: #fff; }
+    code, th { background: #e8f0ed; }
+    pre, th, td, hr { border-color: #e4dfd4; }
+    blockquote, section.footnotes { color: #565c61; }
+    nav.sl-toc { border-color: #e4dfd4; }
+    nav.sl-toc a.sl-toc-item { color: #2b6d64; }
+    .sl-eq { background: #f0e0bd; }
+    .sl-hnumber { color: #666c72; }
+  }
+
+</style>
+</head>
+<body>
+
+<h1 id="sl-toc-0"><span class="sl-hnumber">1</span> 第一章 开头</h1><nav class="sl-toc" aria-label="目录"><a class="sl-toc-item" data-level="1" data-toc-index="0" href="#sl-toc-0">1 第一章 开头</a><a class="sl-toc-item" data-level="2" data-toc-index="1" href="#sl-toc-1">1.1 第一节</a><a class="sl-toc-item" data-level="3" data-toc-index="2" href="#sl-toc-2">1.1.1 细节甲</a><a class="sl-toc-item" data-level="4" data-toc-index="3" href="#sl-toc-3">1.1.1.1 第四级</a><a class="sl-toc-item" data-level="5" data-toc-index="4" href="#sl-toc-4">1.1.1.1.1 第五级</a><a class="sl-toc-item" data-level="6" data-toc-index="5" href="#sl-toc-5">1.1.1.1.1.1 第六级</a><a class="sl-toc-item" data-level="2" data-toc-index="6" href="#sl-toc-6">1.2 第二节</a><a class="sl-toc-item" data-level="3" data-toc-index="7" href="#sl-toc-7">1.2.1 细节乙</a><a class="sl-toc-item" data-level="1" data-toc-index="8" href="#sl-toc-8">2 第二章 结尾</a><a class="sl-toc-item" data-level="2" data-toc-index="9" href="#sl-toc-9">2.1 2.1 已手工带号的节</a></nav><p>这是正文，含 <code># 行内不是标题</code>。</p><pre><code class="language-js">// # 代码块里的井号不是标题
+const x = 1</code></pre><h2 id="sl-toc-1"><span class="sl-hnumber">1.1</span> 第一节</h2><h3 id="sl-toc-2"><span class="sl-hnumber">1.1.1</span> 细节甲</h3><h4 id="sl-toc-3"><span class="sl-hnumber">1.1.1.1</span> 第四级</h4><h5 id="sl-toc-4"><span class="sl-hnumber">1.1.1.1.1</span> 第五级</h5><h6 id="sl-toc-5"><span class="sl-hnumber">1.1.1.1.1.1</span> 第六级</h6><h2 id="sl-toc-6"><span class="sl-hnumber">1.2</span> 第二节</h2><h3 id="sl-toc-7"><span class="sl-hnumber">1.2.1</span> 细节乙</h3><h1 id="sl-toc-8"><span class="sl-hnumber">2</span> 第二章 结尾</h1><h2 id="sl-toc-9"><span class="sl-hnumber">2.1</span> 2.1 已手工带号的节</h2><table style="min-width: 50px;"><colgroup><col style="min-width: 25px;"><col style="min-width: 25px;"></colgroup><tbody><tr><th><p>列一</p></th><th><p>列二</p></th></tr><tr><td><p># 表格里不是标题</p></td><td><p>值</p></td></tr></tbody></table><p>结尾段落。</p>
+
+</body>
+</html>

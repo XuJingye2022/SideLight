@@ -2,6 +2,11 @@
 
 版本号在 `package.json`。每发一版加一节，最近的在上面。
 
+## 0.33.0 — 2026-12-26
+
+- 标题左侧显示 H1–H6 级别标记；设置可开自动编号（默认关），模板支持 `{1}`–`{6}`；编号只作为视图装饰，不写进 Markdown；预览与 HTML 导出带同一编号。文件菜单新增「标题 → 把标题编号写入正文」，一次撤销可还原（issue #4）。
+- 搜索与批注来源的「在浏览器打开」通过宿主桥交给系统默认浏览器；新增 Windows WebView2 与 macOS WKWebView 的 `openExternal` / `open-result`，仅允许 http/https；浏览器环境退回 `window.open(..., noopener,noreferrer)`（issue #3）。
+
 ## 0.32.3 — 2026-12-26
 
 - Windows 安装器新增桌面快捷方式（可选，默认勾选；卸载时删除），解决安装后找不到启动入口（issue #1）。

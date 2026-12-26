@@ -353,3 +353,134 @@ test('导出样式漂移门：底色与 sup/sub 五项逐项读 src/styles.css �
     }
   }
 })
+
+/* ---------- issue #4：标题自动编号只加在导出输出上（导航、正文、样式） ---------- */
+
+test('导出目录：带 headingTemplate 时条目文字前缀同一套编号（嵌套标题也占编号）', () => {
+  const doc = tocSchema.node('doc', null, [
+    tocHeading(1, '一'),
+    tocSchema.node('blockquote', null, [tocHeading(2, '引用里的标题')]),
+    tocHeading(2, '二'),
+    tocPara('[TOC]'),
+  ])
+  const toc = buildExportToc(doc, null, { headingTemplate: '{1}.{2}.{3}' })
+  assert.ok(toc)
+  // 顶层条目只有两个；引用里的 H2 先占了 1.1，所以顶层「二」是 1.2
+  assert.deepEqual(toc.ids, ['sl-toc-0', 'sl-toc-1'])
+  assert.ok(toc.nav.includes('href="#sl-toc-0">1 一</a>'), toc.nav)
+  assert.ok(toc.nav.includes('href="#sl-toc-1">1.2 二</a>'), toc.nav)
+  assert.ok(!toc.nav.includes('引用里的标题'))
+  // 不传 headingTemplate：目录与旧行为逐字节一致，没有编号
+  const plain = buildExportToc(doc, null)
+  assert.ok(plain)
+  assert.ok(plain.nav.includes('href="#sl-toc-0">一</a>'))
+  assert.ok(plain.nav.includes('href="#sl-toc-1">二</a>'))
+  assert.equal(plain.nav.includes('1.2'), false)
+})
+
+test('导出目录：自定义模板与非法模板（回退默认）', () => {
+  const doc = tocSchema.node('doc', null, [tocHeading(1, '甲'), tocHeading(2, '乙'), tocPara('[TOC]')])
+  const custom = buildExportToc(doc, null, { headingTemplate: '{1}-{2}' })
+  assert.ok(custom)
+  assert.ok(custom.nav.includes('href="#sl-toc-1">1-1 乙</a>'), custom.nav)
+  const fallback = buildExportToc(doc, null, { headingTemplate: '{9}' })
+  assert.ok(fallback)
+  assert.ok(fallback.nav.includes('href="#sl-toc-0">1 甲</a>'), fallback.nav)
+  assert.ok(fallback.nav.includes('href="#sl-toc-1">1.1 乙</a>'), fallback.nav)
+})
+
+test('HTML 导出带 headingTemplate：正文标题前插入 sl-hnumber span，脚注里的「注释」标题不编号', () => {
+  const bodyHtml =
+    '<h1>一</h1><blockquote><h2>引用里的标题</h2></blockquote><h2 id="sl-toc-0">二</h2><p>正文 <code># 不是标题</code></p>'
+  const html = buildHtmlDocument({
+    title: '编号.md',
+    bodyHtml,
+    headingTemplate: '{1}.{2}.{3}',
+    footnotes: '[^1]: 注释内容',
+  })
+  assert.ok(html.includes('<h1><span class="sl-hnumber">1</span> 一</h1>'), 'H1 得 1')
+  assert.ok(html.includes('<h2><span class="sl-hnumber">1.1</span> 引用里的标题</h2>'), '嵌套 H2 得 1.1')
+  assert.ok(
+    html.includes('<h2 id="sl-toc-0"><span class="sl-hnumber">1.2</span> 二</h2>'),
+    '属性保留、顶层 H2 得 1.2（与预览 / 编辑视图同序）',
+  )
+  assert.ok(html.includes('<code># 不是标题</code>'))
+  // 脚注的「注释」标题不能拿编号
+  const footStart = html.indexOf('<section class="footnotes">')
+  assert.ok(footStart > 0)
+  const foot = html.slice(footStart)
+  assert.ok(foot.includes('<h2>注释</h2>'))
+  assert.equal(foot.includes('sl-hnumber'), false)
+})
+
+test('HTML 导出不传 headingTemplate：正文不插编号 span（旧行为 / 默认关）', () => {
+  const html = buildHtmlDocument({ title: '普通.md', bodyHtml: '<h1>一</h1><h2>二</h2>' })
+  assert.ok(html.includes('<h1>一</h1><h2>二</h2>'))
+  assert.equal(html.includes('class="sl-hnumber"'), false)
+  assert.equal(html.includes('class="sl-toc-item"><span'), false)
+  // 不传与传 undefined 等价；默认模板文字不会漏进正文
+  assert.equal(html.includes('<span class="sl-hnumber">1</span>'), false)
+})
+
+test('HTML 导出带 headingTemplate：自定义模板、非法模板回退默认、模板文字转义', () => {
+  const custom = buildHtmlDocument({
+    title: '自定义.md',
+    bodyHtml: '<h1>甲</h1><h2>乙</h2><h2>丙</h2>',
+    headingTemplate: '{1}-{2}',
+  })
+  assert.ok(custom.includes('<h1><span class="sl-hnumber">1</span> 甲</h1>'))
+  assert.ok(custom.includes('<h2><span class="sl-hnumber">1-1</span> 乙</h2>'))
+  assert.ok(custom.includes('<h2><span class="sl-hnumber">1-2</span> 丙</h2>'))
+
+  const fallback = buildHtmlDocument({
+    title: '回退.md',
+    bodyHtml: '<h1>甲</h1><h2>乙</h2>',
+    headingTemplate: '{7}',
+  })
+  assert.ok(fallback.includes('<h1><span class="sl-hnumber">1</span> 甲</h1>'))
+  assert.ok(fallback.includes('<h2><span class="sl-hnumber">1.1</span> 乙</h2>'))
+
+  const escaped = buildHtmlDocument({
+    title: '转义.md',
+    bodyHtml: '<h1>甲</h1><h2>乙</h2>',
+    headingTemplate: '{1}<b>{2}',
+  })
+  assert.ok(escaped.includes('<span class="sl-hnumber">1&lt;b&gt;1</span> 乙'))
+  assert.equal(escaped.includes('<span class="sl-hnumber">1<b>1'), false)
+})
+
+test('导出样式：.sl-hnumber 三处（浅 / 深 / 打印），色值与屏幕 --ink-faint 一致，其余五项同屏幕规则', () => {
+  const [light, dark, print] = syntaxRules('.sl-hnumber', 3)
+  const base = declarations(light)
+  assert.equal(base.get('color'), '#666c72', '浅色编号用 --ink-faint 浅色值')
+  assert.equal(base.get('font-weight'), '500')
+  assert.equal(base.get('font-size'), '0.9em')
+  assert.equal(base.get('font-variant-numeric'), 'tabular-nums')
+  assert.equal(base.get('letter-spacing'), '0')
+  assert.equal(base.get('margin-right'), '0.12em')
+  assert.equal(declarations(dark).get('color'), '#9aa0a6', '深色系统下换成 --ink-faint 深色值')
+  assert.equal(declarations(print).get('color'), '#666c72', '打印回浅色值')
+  assert.ok(dark.at < print.at, '深色块必须排在打印块之前')
+
+  // 漂移门：读 src/styles.css 的 token 与屏幕规则逐项对照
+  const css = readFileSync('src/styles.css', 'utf8')
+  const rules: CssRule[] = [...css.matchAll(/([^{}]*)\{([^{}]*)\}/g)].map((match) => ({
+    selector: match[1].replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/\s+/g, ' ').trim(),
+    body: match[2].replace(/\s+/g, ' '),
+    at: match.index ?? 0,
+  }))
+  const vars = (selector: string): Map<string, string> => {
+    const rule = rules.find((candidate) => candidate.selector === selector)
+    assert.ok(rule, `styles.css 里找不到「${selector}」变量块`)
+    return declarations(rule)
+  }
+  const screenRule = rules.find((rule) => rule.selector === '.doc-body .sl-hnumber')
+  assert.ok(screenRule, 'styles.css 里找不到 .doc-body .sl-hnumber')
+  const screen = declarations(screenRule)
+  assert.equal(screen.get('color'), 'var(--ink-faint)')
+  assert.equal(base.get('color'), vars(':root').get('--ink-faint'))
+  assert.equal(declarations(dark).get('color'), vars("html[data-theme='dark']").get('--ink-faint'))
+  for (const property of ['font-weight', 'font-size', 'font-variant-numeric', 'letter-spacing', 'margin-right']) {
+    assert.equal(base.get(property), screen.get(property), `${property} 与屏幕不一致`)
+  }
+})

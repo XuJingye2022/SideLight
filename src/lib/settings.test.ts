@@ -235,3 +235,81 @@ test('sidebarWidth：落盘后读回同一值，不影响整页缩放那两条�
   assert.equal(loadSettings().sidebarWidth, 300)
 })
 
+/* ── issue #4：标题级别显示与自动编号设置（默认值、缺键迁移、非法模板回退） ── */
+
+const DEFAULT_HEADING_TEMPLATE = '{1}.{2}.{3}.{4}.{5}.{6}'
+
+test('标题设置：默认显示级别、不自动编号、默认模板；不升 SETTINGS_VERSION', async () => {
+  const { loadSettings, DEFAULT_SETTINGS, SETTINGS_VERSION } = await setup(undefined)
+  assert.equal(DEFAULT_SETTINGS.showHeadingLevels, true)
+  assert.equal(DEFAULT_SETTINGS.headingNumbering, false)
+  assert.equal(DEFAULT_SETTINGS.headingNumberTemplate, DEFAULT_HEADING_TEMPLATE)
+  const loaded = loadSettings()
+  assert.equal(loaded.showHeadingLevels, true)
+  assert.equal(loaded.headingNumbering, false)
+  assert.equal(loaded.headingNumberTemplate, DEFAULT_HEADING_TEMPLATE)
+  assert.equal(SETTINGS_VERSION, 2, 'issue #4 不升设置版本')
+})
+
+test('标题设置：旧存档缺这三个键读成默认，明确保存的值原样读回', async () => {
+  const old = await setup({ fontSize: 17, settingsVersion: 2 })
+  assert.equal(old.loadSettings().showHeadingLevels, true)
+  assert.equal(old.loadSettings().headingNumbering, false)
+  assert.equal(old.loadSettings().headingNumberTemplate, DEFAULT_HEADING_TEMPLATE)
+
+  const saved = await setup({
+    showHeadingLevels: false,
+    headingNumbering: true,
+    headingNumberTemplate: '第{1}章 · {2}',
+    settingsVersion: 2,
+  })
+  const loaded = saved.loadSettings()
+  assert.equal(loaded.showHeadingLevels, false, '显式关掉级别显示要保留')
+  assert.equal(loaded.headingNumbering, true)
+  assert.equal(loaded.headingNumberTemplate, '第{1}章 · {2}')
+  assert.equal(loaded.settingsVersion, 2)
+})
+
+test('标题设置：编号开关只认布尔 true；非真值不算打开（序列化/旧档脏值不误开）', async () => {
+  for (const dirty of ['true', 1, {}, null]) {
+    const mod = await setup({ headingNumbering: dirty })
+    assert.equal(mod.loadSettings().headingNumbering, false, `headingNumbering=${JSON.stringify(dirty)} 不能当真`)
+  }
+  // 缺键 / 非 false 的级别显示都按开处理，只有显式 false 才关
+  for (const value of [undefined, true, 'false', 0, null]) {
+    const mod = await setup(value === undefined ? {} : { showHeadingLevels: value })
+    assert.equal(mod.loadSettings().showHeadingLevels, true, `showHeadingLevels=${JSON.stringify(value)} 应读成开`)
+  }
+})
+
+test('标题设置：非法模板回退默认（空串 / 未知占位符 / 无占位符 / 超长 / 非字符串）', async () => {
+  for (const bad of ['', '   ', '{0}', '{7}', '{a}', '{}', '{{1}}', '{1', '第章', 'x'.repeat(41), 42, null, { t: 1 }]) {
+    const mod = await setup({ headingNumberTemplate: bad })
+    assert.equal(mod.loadSettings().headingNumberTemplate, DEFAULT_HEADING_TEMPLATE, `模板 ${JSON.stringify(bad)} 应回退默认`)
+  }
+  const good = await setup({ headingNumberTemplate: '  （{1}）  ' })
+  assert.equal(good.loadSettings().headingNumberTemplate, '（{1}）')
+})
+
+test('标题设置：落盘后读回同一份，SETTINGS_VERSION 仍为 2', async () => {
+  const { storage, loadSettings, saveSettings } = await setup(undefined)
+  const loaded = loadSettings()
+  loaded.showHeadingLevels = false
+  loaded.headingNumbering = true
+  loaded.headingNumberTemplate = '{1}-{2}'
+  saveSettings(loaded)
+  const saved = JSON.parse(storage.getItem(KEY) as string) as Record<string, unknown>
+  assert.equal(saved.settingsVersion, 2)
+  assert.equal(saved.showHeadingLevels, false)
+  assert.equal(saved.headingNumbering, true)
+  assert.equal(saved.headingNumberTemplate, '{1}-{2}')
+  const again = await setup(saved)
+  const read = again.loadSettings()
+  assert.equal(read.showHeadingLevels, false)
+  assert.equal(read.headingNumbering, true)
+  assert.equal(read.headingNumberTemplate, '{1}-{2}')
+  assert.equal(read.settingsVersion, 2)
+  // 不影响既有设置链
+  assert.equal(read.pageZoom, 100)
+  assert.equal(read.sidebarWidth, 218)
+})

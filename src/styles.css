@@ -336,6 +336,9 @@ button:disabled {
   max-width: 36rem;
   margin: 0 auto;
   position: relative;
+  /* issue #4：标题级别标记在缩进槽里；正文列太窄（缩放 / 宽窗挤压）时用容器查询把它收起、取消缩进 */
+  container-type: inline-size;
+  container-name: doc-column;
 }
 
 /* 源码模式：编辑视图保留排版、只把尺寸收成 0，不卸载编辑器。
@@ -784,6 +787,58 @@ button:disabled {
   line-height: 1.45;
   font-weight: 600;
   margin: 1.15em 0 0.45em;
+}
+
+/* issue #4：标题级别标记（H1–H6）与自动编号。都是 ProseMirror 装饰，不在文档里：
+   - 级别标记是 widget 里的绝对定位药丸，坐在标题左侧的缩进槽里（标题用 padding-left 让出槽位）；
+   - 编号是同一枚 widget 里的行内 span，排在标题文字前，看起来像前缀。
+   槽位宽 2.9rem，药丸宽 2.15rem，两者之间留 0.75rem 间隙。字号用 --text-xs，与全站小字一致。 */
+.doc-body :is(h1, h2, h3, h4, h5, h6).sl-heading-leveled {
+  position: relative;
+  padding-left: 2.9rem;
+}
+
+.doc-body .sl-heading-mark {
+  user-select: none;
+  -webkit-user-select: none;
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+.doc-body .sl-heading-level {
+  position: absolute;
+  left: 0;
+  /* 垂直居中在标题第一行的行框里（lh = 标题当前行高）；不支持 lh 的旧内核退回 0.35em */
+  top: 0.35em;
+  top: calc((1lh - 1.25rem) / 2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  min-width: 2.15rem;
+  height: 1.25rem;
+  padding: 0 0.3rem;
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--line));
+  border-radius: 0.32rem;
+  background: var(--accent-wash);
+  color: var(--accent-ink);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  font-style: normal;
+  line-height: 1;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+.doc-body .sl-hnumber {
+  color: var(--ink-faint);
+  font-weight: 500;
+  font-size: 0.9em;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0;
+  margin-right: 0.12em;
+  white-space: nowrap;
 }
 
 .doc-body p {
@@ -2071,6 +2126,11 @@ button:disabled {
   border-color: var(--line-input);
 }
 
+/* issue #4：标题编号模板不合法时的输入框描边（提示文字同时改口，不靠颜色单独传达） */
+.field input[aria-invalid='true'] {
+  border-color: var(--danger);
+}
+
 .dialog-actions {
   position: sticky;
   bottom: 0;
@@ -3294,6 +3354,16 @@ button:disabled {
     display: none;
   }
 
+  /* issue #4：纸面不印编辑视图的级别药丸，也不为它留缩进槽；编号是读者要看的，行内保留。
+     与屏幕规则同权重（或更高），靠本块排在后面胜出；窄窗块里重复同样的取消规则。 */
+  .doc-body :is(h1, h2, h3, h4, h5, h6).sl-heading-leveled {
+    padding-left: 0;
+  }
+
+  .doc-body .sl-heading-level {
+    display: none;
+  }
+
   .doc-body .tiptap-mathematics-render.sl-math-reveal > .katex {
     display: inline;
   }
@@ -3821,6 +3891,16 @@ button:disabled {
     padding: 32px 20px 160px;
   }
 
+  /* issue #4：窄窗隐藏 H1–H6 级别标记、收回缩进槽，标题字号 / 行高 / 字重照旧；
+     自动编号若开着仍作为行内前缀显示（它属于阅读内容，不占页边）。 */
+  .doc-body :is(h1, h2, h3, h4, h5, h6).sl-heading-leveled {
+    padding-left: 0;
+  }
+
+  .doc-body .sl-heading-level {
+    display: none;
+  }
+
   .margin-rail {
     display: none;
   }
@@ -3950,6 +4030,18 @@ button:disabled {
     font-size: 13px;
     line-height: 1;
     cursor: pointer;
+  }
+}
+
+/* issue #4：宽窗里正文列被挤窄（整页放大 / 侧栏与右栏都拉宽）时，与窄窗一样收起级别药丸与缩进槽；
+   编号照旧行内显示。容器是 .doc-column（见其 container-type / container-name）。 */
+@container doc-column (max-width: 420px) {
+  .doc-body :is(h1, h2, h3, h4, h5, h6).sl-heading-leveled {
+    padding-left: 0;
+  }
+
+  .doc-body .sl-heading-level {
+    display: none;
   }
 }
 
