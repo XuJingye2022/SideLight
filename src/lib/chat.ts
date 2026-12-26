@@ -158,10 +158,10 @@ export function chatScrollOnUpdate(grew: boolean, stick: boolean): boolean {
 /**
  * 第 116 轮 B-242：对话记录里的发言者署名。
  *
- * 只给显示层用（渲染成 `<span class="rail-chat-speaker">`，视觉上 sr-only，读屏与复制能读到）：
- * 只显示层，不进 `turn.text`——模型历史、流式拼接与 401 收尾都不该看见这两个字。
- * `我：` 对应用户那一句，`侧灯：` 对应助手那一句。
+ * 只给显示层用（渲染成可见的 `<span class="rail-chat-speaker">`，读屏与复制都能读到）：
+ * 只显示层，不进 `turn.text`——模型历史、流式拼接与 401 收尾都不该看见这几个字。
+ * issue #6：用户是「你」，助手是「侧灯」，短标签直接放进各自消息卡片的抬头。
  */
 export function chatSpeaker(role: ChatTurn['role']): string {
-  return role === 'user' ? '我：' : '侧灯：'
+  return role === 'user' ? '你' : '侧灯'
 }

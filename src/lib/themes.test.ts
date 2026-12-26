@@ -265,3 +265,54 @@ test('对话输入框有主题配色，三套主题下字色 / 边框色都过 A
   // 口径：只保证内侧邻色（填充 --panel）；.margin-rail 本身没有底色、落到 --paper，
   // 外侧那一对不在本门内（第 106 轮 CR-3），改填充或给 rail 加底色时这里不响。
 })
+
+/**
+ * issue #6：对话页签与批注追问的身份配色必须吃主题 token，正文与标签在三套主题下都 ≥4.5:1。
+ * 读法同上一组：ruleDeclarations 抽声明，resolveColor 还原 token，contrastRatio 算 WCAG 对比度。
+ */
+test('对话消息与批注追问在三套主题下正文/标签都 ≥4.5:1（issue #6）', () => {
+  const surfaces = [
+    { selector: '.rail-chat-turn.is-user', base: '.rail-chat-turn', bg: '--panel', label: '对话/用户气泡' },
+    { selector: '.rail-chat-turn.is-assistant', base: '.rail-chat-turn', bg: '--accent-wash', label: '对话/侧灯卡片' },
+    { selector: '.thread-turn.thread-user', base: '.thread-turn', bg: '--panel', label: '批注追问/用户气泡' },
+    { selector: '.thread-turn.thread-assistant', base: '.thread-turn', bg: '--accent-wash', label: '批注追问/侧灯卡片' },
+  ]
+  const css = readFileSync('src/styles.css', 'utf8')
+  assert.equal(ruleDeclarations('.rail-chat-turn').color, 'var(--ink)', '对话正文颜色应吃 --ink')
+  assert.equal(ruleDeclarations('.thread-turn').color, 'var(--ink)', '批注追问正文颜色应吃 --ink')
+  assert.equal(ruleDeclarations('.rail-chat-speaker').color, 'var(--ink-soft)', '用户标签字色应吃 --ink-soft')
+  assert.match(
+    css,
+    /\.rail-chat-turn\.is-assistant \.rail-chat-speaker,\s*\.thread-turn\.thread-assistant \.rail-chat-speaker \{\s*color: var\(--accent-ink\);/,
+    '侧灯标签字色应吃 --accent-ink',
+  )
+
+  const themes: [string, string][] = [
+    ['浅色', ':root'],
+    ['暖纸', "html[data-theme='sepia']"],
+    ['深色', "html[data-theme='dark']"],
+  ]
+  const table: string[] = []
+  for (const [name, selector] of themes) {
+    const vars = cssVars(selector)
+    for (const surface of surfaces) {
+      const color = ruleDeclarations(surface.base).color
+      const surfaceDeclarations = ruleDeclarations(surface.selector)
+      assert.equal(surfaceDeclarations.background, `var(${surface.bg})`, `${surface.label}的底色应吃 ${surface.bg}`)
+      const ratio = contrastRatio(resolveColor(color, vars), resolveColor(surfaceDeclarations.background, vars))
+      table.push(`${name}/${surface.label}=${ratio.toFixed(2)}`)
+      assert.ok(ratio >= 4.5, `${name}的${surface.label}正文只有 ${ratio.toFixed(3)}:1，低于 4.5`)
+    }
+    const labelPairs: [string, string, string][] = [
+      ['用户标签', '--ink-soft', '--panel'],
+      ['侧灯标签', '--accent-ink', '--accent-wash'],
+    ]
+    for (const [label, fg, bg] of labelPairs) {
+      const ratio = contrastRatio(vars[fg], vars[bg])
+      table.push(`${name}/${label}=${ratio.toFixed(2)}`)
+      assert.ok(ratio >= 4.5, `${name}的${label}只有 ${ratio.toFixed(3)}:1，低于 4.5`)
+    }
+  }
+  // 三套主题 ×（4 个正文面 + 2 个标签）= 18 对，全部算过；主题或消息面被删少时先红
+  assert.equal(table.length, 18, table.join(' '))
+})

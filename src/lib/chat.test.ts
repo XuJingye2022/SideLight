@@ -329,18 +329,14 @@ test('RailChat 的贴底判据（静态门）：单点写入、现场读、不�
 /**
  * 第 116 轮 B-242：对话记录里用户与侧灯两条消息没有可读的发言者标识（WCAG 1.3.1 / 1.4.1）。
  *
- * 修法只在显示层加一枚 sr-only 署名，`turn.text` 不动（进模型历史、流式拼接与 401 收尾的
- * 都是原文）。浏览器侧 before/after 对照见 `.tmp/e2e-r116-speaker.mjs` 与
- * `.tmp/r116-speaker-{before,after}.json`；这里断纯函数与两条读源码的机械门
+ * issue #6 起署名从 sr-only 改成可见抬头：用户「你」、助手「侧灯」。`turn.text` 仍不动
+ * （进模型历史、流式拼接与 401 收尾的都是原文）。这里断纯函数与读源码的机械门
  * （按块切 `styles.css`，照 `touchTargets.test.ts` 的做法）。
  */
-test('对话发言者署名：用户「我：」、助手「侧灯：」，全角冒号且互不相同', () => {
-  assert.equal(chatSpeaker('user'), '我：')
-  assert.equal(chatSpeaker('assistant'), '侧灯：')
+test('对话发言者署名：用户「你」、助手「侧灯」，互不相同且不带隐藏式冒号', () => {
+  assert.equal(chatSpeaker('user'), '你')
+  assert.equal(chatSpeaker('assistant'), '侧灯')
   assert.notEqual(chatSpeaker('user'), chatSpeaker('assistant'), '两枚署名必须分得清，否则读屏还是听不出谁在说')
-  for (const label of [chatSpeaker('user'), chatSpeaker('assistant')]) {
-    assert.match(label, /：$/, `署名要以全角冒号收尾，实际「${label}」`)
-  }
 })
 
 /**
@@ -369,44 +365,105 @@ test('RailChat 的署名渲染（静态门）：每 turn 恰 1 枚、条件是�
   assert.match(render, /busy && turn\.role === 'assistant' \? '…'/, 'busy 期间的「…」占位不能被顺手删掉')
 })
 
-/** 静态门 ③：sr-only 块恰 1 块、6 条声明逐项、三禁写只在该块里断 0（全文件有同名字段，照块断） */
-test('署名的 sr-only 样式（静态门）：恰 1 块、6 条声明、三禁写在块内 0', () => {
+type CssBlock = { selector: string; declarations: Map<string, string> }
+
+const cssBlocks = (): CssBlock[] => {
   const css = readFileSync('src/styles.css', 'utf8')
-  const blocks: { selector: string; body: string }[] = []
+  const blocks: CssBlock[] = []
   for (const match of css.matchAll(/([^{}]*)\{([^{}]*)\}/g)) {
     const selector = match[1]
       .replace(/\/\*[\s\S]*?\*\//g, ' ')
       .replace(/\s+/g, ' ')
       .trim()
     if (selector.length === 0) continue
-    blocks.push({ selector, body: match[2].replace(/\s+/g, ' ') })
+    const declarations = new Map<string, string>()
+    for (const part of match[2].replace(/\s+/g, ' ').split(';')) {
+      const at = part.indexOf(':')
+      if (at < 0) continue
+      declarations.set(part.slice(0, at).trim(), part.slice(at + 1).trim())
+    }
+    blocks.push({ selector, declarations })
   }
-  const own = blocks.filter((block) => block.selector === '.rail-chat-speaker')
-  assert.equal(own.length, 1, `styles.css 里 .rail-chat-speaker 规则块必须恰 1 条，实际 ${own.length}`)
+  return blocks
+}
 
-  const declarations = new Map<string, string>()
-  for (const part of own[0].body.split(';')) {
-    const at = part.indexOf(':')
-    if (at < 0) continue
-    declarations.set(part.slice(0, at).trim(), part.slice(at + 1).trim())
+const singleBlock = (blocks: CssBlock[], selector: string): Map<string, string> => {
+  const found = blocks.filter((block) => block.selector === selector)
+  assert.equal(found.length, 1, `styles.css 里 ${selector} 规则块必须恰 1 条，实际 ${found.length}`)
+  return found[0].declarations
+}
+
+/** 静态门 ③（issue #6）：发言者标签是可见真文本，不再是 sr-only；两种角色的标签与气泡分开。 */
+test('发言者标签可见（静态门）：不再藏成 1px，用户与侧灯不靠颜色单独区分', () => {
+  const blocks = cssBlocks()
+  const speaker = singleBlock(blocks, '.rail-chat-speaker')
+  assert.equal(speaker.get('display'), 'block', '发言者标签要可见，不能回到 sr-only')
+  assert.equal(speaker.get('position'), undefined, '不许再用绝对定位把标签藏成 1px')
+  assert.equal(speaker.get('clip-path'), undefined, '不许再裁掉标签')
+  assert.notEqual(speaker.get('overflow'), 'hidden', '不许再裁剪标签')
+  assert.equal(speaker.get('color'), 'var(--ink-soft)', '用户标签用现有主题 token')
+  for (const forbidden of ['display:none', 'visibility:hidden', 'user-select:none']) {
+    assert.ok(![...speaker].some(([key, value]) => `${key}:${value}`.replace(/\s+/g, '') === forbidden), `署名块里不许写 ${forbidden}`)
   }
-  assert.deepEqual(
-    [...declarations.entries()],
-    [
-      ['position', 'absolute'],
-      ['width', '1px'],
-      ['height', '1px'],
-      ['overflow', 'hidden'],
-      ['clip-path', 'inset(50%)'],
-      ['white-space', 'nowrap'],
-    ],
-    'sr-only 必须恰这 6 条声明：显隐/裁切/不换行，多一条少一条都算走样',
+
+  const user = singleBlock(blocks, '.rail-chat-turn.is-user')
+  assert.equal(user.get('width'), 'fit-content', '用户气泡宽度随内容')
+  assert.equal(user.get('max-width'), '85%', '用户气泡最宽 85%')
+  assert.equal(user.get('margin-left'), 'auto', '用户气泡靠右对齐')
+  assert.equal(user.get('background'), 'var(--panel)', '用户气泡吃主题中性底')
+  assert.match(user.get('border') ?? '', /^1px solid var\(--line-strong\)$/, '用户气泡有完整轮廓')
+  assert.equal(user.get('border-radius'), '14px 14px 4px 14px', '用户气泡右下收尖的圆角')
+
+  const assistant = singleBlock(blocks, '.rail-chat-turn.is-assistant')
+  assert.equal(assistant.get('width'), '100%', '侧灯消息是通栏卡片')
+  assert.equal(assistant.get('background'), 'var(--accent-wash)', '侧灯卡片吃主题浅强调底')
+  assert.equal(assistant.get('border-left'), '3px solid var(--accent)', '侧灯卡片左侧 3px 强调线')
+  assert.equal(assistant.get('border-radius'), '3px 10px 10px 3px', '侧灯卡片左侧小圆角，与用户气泡形状不同')
+
+  const userLabel = singleBlock(blocks, '.rail-chat-turn.is-user .rail-chat-speaker')
+  assert.equal(userLabel.get('text-align'), 'right', '用户标签随气泡靠右')
+
+  const assistantLabel = blocks.find(
+    (block) =>
+      block.selector.includes('.rail-chat-turn.is-assistant .rail-chat-speaker') &&
+      block.selector.includes('.thread-turn.thread-assistant .rail-chat-speaker'),
   )
+  assert.ok(assistantLabel, '侧灯标签的强调色与强调线共用同一条规则（对话页签 + 批注追问）')
+  assert.equal(assistantLabel.declarations.get('color'), 'var(--accent-ink)')
 
-  // 三禁写只查这一块：全文件在 styles.css:332/:348/:909 有同名字段（plan-review P2-4）
-  for (const forbidden of [/display\s*:\s*none/, /visibility\s*:\s*hidden/, /user-select\s*:\s*none/]) {
-    assert.doesNotMatch(own[0].body, forbidden, `署名块里不许写 ${forbidden}：前两者会把文本从 innerText 与 AX 树摘掉，后者让复制丢前缀`)
-  }
+  const assistantDot = blocks.find(
+    (block) =>
+      block.selector.includes('.rail-chat-turn.is-assistant .rail-chat-speaker::before') &&
+      block.selector.includes('.thread-turn.thread-assistant .rail-chat-speaker::before'),
+  )
+  assert.ok(assistantDot, '侧灯标签的小圆点在两种场景共用')
+  assert.equal(assistantDot.declarations.get('background'), 'var(--accent)')
+  assert.equal(assistantDot.declarations.get('content'), "''")
+})
+
+/** 静态门 ④（issue #6）：页边批注的追问记录有明确 role，复用同一对身份标签与气泡语言。 */
+test('批注追问复用身份语言（静态门）：按 turn.role 渲染「你 / 侧灯」，用户与侧灯样式分开', () => {
+  const rail = readFileSync('src/components/MarginRail.tsx', 'utf8')
+  const at = rail.indexOf('className={`thread-turn thread-${turn.role}`}')
+  assert.ok(at >= 0, '找不到批注追问条目的渲染')
+  const render = rail.slice(at, at + 600)
+  assert.ok(render.indexOf('rail-chat-speaker') > 0, '追问条目要带可见身份标签')
+  assert.match(render, /turn\.role === 'user' \? '你' : '侧灯'/, '追问标签与对话页签同一对文案')
+  assert.ok(render.includes('<InlineText text={threadText(turn)} />'), '追问正文与 [AGENT] 前缀不改')
+
+  const blocks = cssBlocks()
+  const user = singleBlock(blocks, '.thread-turn.thread-user')
+  assert.equal(user.get('align-self'), 'flex-end')
+  assert.equal(user.get('width'), 'fit-content')
+  assert.equal(user.get('max-width'), '85%')
+  assert.equal(user.get('background'), 'var(--panel)')
+  assert.equal(user.get('border'), '1px solid var(--line-strong)')
+  const assistant = singleBlock(blocks, '.thread-turn.thread-assistant')
+  assert.equal(assistant.get('align-self'), 'stretch')
+  assert.equal(assistant.get('background'), 'var(--accent-wash)')
+  assert.equal(assistant.get('border-left'), '3px solid var(--accent)')
+  const label = singleBlock(blocks, '.thread-turn .rail-chat-speaker')
+  assert.equal(label.get('display'), 'inline', '批注卡里标签与正文同一行，省高度')
 })
 
 /**

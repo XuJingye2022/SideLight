@@ -337,3 +337,122 @@ test('styles.css 仍有 .doc-name-input，且不写死色值', () => {
   assert.ok(!/tree-write-warn\w*/.test(cssSource), '旧的警示行样式已删')
 })
 
+/* ---------- 保存成功反馈（issue #2）：成功只进状态栏，失败/损失/取消仍走 toast ---------- */
+
+const statusBarSource = readFileSync('src/components/StatusBar.tsx', 'utf8')
+const sliceBetween = (source: string, startMarker: string, endMarker: string): string => {
+  const start = source.indexOf(startMarker)
+  assert.ok(start >= 0, `找不到起点：${startMarker}`)
+  const end = source.indexOf(endMarker, start + startMarker.length)
+  assert.ok(end > start, `找不到终点：${endMarker}`)
+  return source.slice(start, end)
+}
+
+test('issue #2：手动保存 / 保存到工作区 / 宿主保存成功都不再弹「已保存」toast', () => {
+  const finishSaved = sliceBetween(appSource, 'const finishSaved = useCallback(', 'const saveIntoWorkspace = useCallback(')
+  assert.ok(!/setNotice\s*\(/.test(finishSaved), 'finishSaved 仍调用 setNotice（手动保存 / 另存为都会弹成功提示）')
+  assert.ok(!finishSaved.includes("label: '另存为'"), 'finishSaved 仍留着成功 toast 的「另存为」动作')
+  assert.ok(!finishSaved.includes('persist: true'), 'finishSaved 仍用 persist 成功提示')
+
+  const saveIntoWorkspace = sliceBetween(appSource, 'const saveIntoWorkspace = useCallback(', 'const recordRevision = useCallback(')
+  assert.ok(!/setNotice\s*\(/.test(saveIntoWorkspace), 'saveIntoWorkspace 仍弹「已保存到」toast')
+  assert.ok(
+    saveIntoWorkspace.includes("refreshTree({ mode: 'adopt', activePath: file.path, announce: false })"),
+    '保存到工作区后的刷新仍会弹「已刷新：新增 1 个」toast',
+  )
+
+  const hostSuccess = sliceBetween(appSource, 'const applyHostSaveSuccess = useCallback(', 'const onMessage = (payload: unknown) =>')
+  assert.ok(!hostSuccess.includes('已保存到'), '宿主保存成功回包仍弹「已保存到」toast')
+  assert.ok(!hostSuccess.includes('persist: true'), '宿主保存成功回包仍用 persist 成功提示')
+  assert.ok(
+    !/setNotice\(\{\s*text:\s*`已保存/.test(hostSuccess),
+    '宿主保存成功回包仍弹「已保存」toast',
+  )
+  assert.ok(hostSuccess.includes('保存回包前有新改动，正在补发。'), '回包前又改字的补发提示不应被一起删掉')
+
+  assert.ok(!/setNotice\(\{\s*text:\s*`已保存/.test(appSource), 'App.tsx 仍有 setNotice({ text: `已保存…` })')
+  assert.ok(!appSource.includes('已保存到 ${'), 'App.tsx 仍有「已保存到 …」的 toast 文案')
+})
+
+test('issue #2：成功反馈改走状态栏——手动保存有短暂「已保存」态，chip 是 role=status', () => {
+  const runSave = sliceBetween(appSource, 'const runSave = useCallback(', 'const requestSave = useCallback(')
+  assert.ok(
+    runSave.includes('if (await performSaveAs(pending.normalized, pending.withEol)) flashManualSaved()'),
+    '另存为成功没点亮状态栏',
+  )
+  assert.ok(runSave.includes('flashManualSaved()'), '手动保存成功没点亮状态栏')
+  assert.ok(runSave.includes('const ok = await performCommit(pending.normalized, pending.withEol, sourceMode)'), '手动保存没走 performCommit')
+  assert.ok(
+    /const ok = await performCommit\(pending\.normalized, pending\.withEol, sourceMode\)\s*if \(!ok\) return\s*if \(pending\.target === 'switch'\) performSwitch\(\)\s*else \{[\s\S]{0,160}?flashManualSaved\(\)/.test(
+      runSave,
+    ),
+    '手动保存要先确认写盘成功再亮「已保存」',
+  )
+
+  const hostSuccess = sliceBetween(appSource, 'const applyHostSaveSuccess = useCallback(', 'const onMessage = (payload: unknown) =>')
+  assert.ok(hostSuccess.includes('flashManualSaved()'), '宿主手动保存成功没点亮状态栏')
+  assert.ok(hostSuccess.includes("sent.kind === 'auto'"), '宿主回包未区分手动/自动保存')
+  assert.ok(hostSuccess.includes("setAutoSaveState('saved')"), '宿主自动保存成功没显示「已自动保存」')
+  assert.ok(hostSuccess.includes('hostSaveWaitersRef.current.length === 0'), '等切文档时不应留旧文档的保存状态')
+
+  const autoSave = sliceBetween(appSource, 'const runAutoSave = useCallback(', 'const scheduleAutoSave = useCallback(')
+  assert.ok(autoSave.includes("sendHostSaveRef.current(normalized, 'auto')"), '宿主自动保存没把 auto 来源传给回包')
+  assert.ok(autoSave.includes("setAutoSaveState('saved')"), '文件自动保存成功没显示「已自动保存」')
+
+  assert.ok(appSource.includes("'saved-manual'"), '缺少手动保存成功的状态')
+  assert.ok(appSource.includes("autoSaveState === 'saved-manual'"), '状态栏没接 saved-manual 标签')
+  assert.ok(appSource.includes('`已保存 ${new Date('), '状态栏没有「已保存」文案')
+  assert.ok(appSource.includes('`已自动保存 ${new Date('), '状态栏没有「已自动保存」文案')
+  const holdMatch = appSource.match(/const MANUAL_SAVED_HOLD_MS = (\d+)/)
+  assert.ok(holdMatch && Number(holdMatch[1]) > 0 && Number(holdMatch[1]) <= 5000, '手动保存的「已保存」应在 5 秒内消失')
+  assert.ok(appSource.includes('MANUAL_SAVED_HOLD_MS)'), '手动保存的「已保存」没有接限时定时器')
+
+  assert.ok(statusBarSource.includes('auto-save-chip'), 'StatusBar 少了保存 chip')
+  assert.ok(
+    /className=\{`status-chip auto-save-chip auto-save-\$\{autoSaveTone\}`\}[\s\S]{0,240}?role="status"/.test(statusBarSource),
+    '保存状态 chip 必须有 role=status',
+  )
+  assert.ok(
+    statusBarSource.includes('aria-live="polite"') && statusBarSource.includes('aria-atomic="true"'),
+    '保存状态 chip 缺少 live region 属性',
+  )
+})
+
+test('issue #2：失败 / 格式损失 / 取消 / 无法确认落点的提示仍保留', () => {
+  const performSaveAs = sliceBetween(appSource, 'const performSaveAs = useCallback(', 'const performCommit = useCallback(')
+  assert.ok(performSaveAs.includes("setNotice({ text: '已取消保存。', kind: 'info' })"), '另存为取消提示丢了')
+  assert.ok(performSaveAs.includes('无法确认落点：'), '另存为无法确认落点提示丢了')
+  assert.ok(performSaveAs.includes('persist: true'), '无法确认落点的提示应保持常驻')
+  assert.ok(performSaveAs.includes("kind: 'error'"), '另存为失败不是错误提示')
+  assert.ok(performSaveAs.includes('describeSaveFailure(error, docNameRef.current)'), '另存为失败没带中文原因')
+
+  const performCommit = sliceBetween(appSource, 'const performCommit = useCallback(', 'const serializeBodyNow = useCallback(')
+  assert.ok(performCommit.includes("setNotice({ text: '已取消保存。', kind: 'info' })"), '无落点保存取消提示丢了')
+  assert.ok(performCommit.includes('无法确认落点：'), '无落点无法确认提示丢了')
+  assert.ok(
+    performCommit.includes("action: { label: '另存为', onClick: () => saveAsCopyRef.current() }"),
+    '无法确认落点时缺少「另存为」动作',
+  )
+  assert.ok(performCommit.includes("kind: 'error'"), '保存失败不是错误提示')
+  assert.ok(
+    performCommit.includes("action: failure.canSaveAs ? { label: '另存为', onClick: () => saveAsCopyRef.current() } : undefined"),
+    '保存失败缺少「另存为」动作',
+  )
+  assert.ok(performCommit.includes('describeSaveFailure(error, target?.name ?? docNameRef.current)'), '保存失败没带中文原因')
+
+  const requestSave = sliceBetween(appSource, 'const requestSave = useCallback(', 'const confirmSave = useCallback(')
+  assert.ok(requestSave.includes('if (losses.length > 0 && !saveWarned)'), '保存前的格式损失拦截丢了')
+  assert.ok(requestSave.includes('setPendingConfirm({ normalized, withEol, target: goal, losses, after })'), '格式损失确认框没接上')
+  const autoSave = sliceBetween(appSource, 'const runAutoSave = useCallback(', 'const scheduleAutoSave = useCallback(')
+  assert.ok(autoSave.includes('if (losses.length > 0)'), '自动保存的格式损失门丢了')
+  assert.ok(autoSave.includes("setAutoSaveState('manual')"), '自动保存遇到损失时没提示「需手动保存」')
+
+  const failureBanner = sliceBetween(appSource, '{saveError && (', '{hostDoc && hostDoc.writable === false')
+  assert.ok(failureBanner.includes('role="alert"'), '宿主保存失败横幅不再是 alert')
+  assert.ok(failureBanner.includes('重试') && failureBanner.includes('另存为'), '宿主保存失败横幅缺少重试/另存为按钮')
+  assert.ok(
+    appSource.includes("setSaveError(hostErrorCopy(String(data.error ?? 'IO')))"),
+    '宿主失败原因没走 hostErrorCopy 中文文案',
+  )
+  assert.ok(appSource.includes('保存超时：宿主 10 秒没有回应。改动还在，可以重试。'), '宿主保存超时提示丢了')
+})

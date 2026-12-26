@@ -271,18 +271,21 @@ type SelectionState = {
   source: 'selection' | 'paragraph'
 }
 
-/** 全局提示：错误带原因与下一步，且不自动消失 */
+/** 全局提示：错误带原因与下一步，且不自动消失。保存成功只进状态栏，不再弹这里的 toast */
 type Notice = {
   text: string
   kind: 'info' | 'error'
   action?: { label: string; onClick: () => void }
   /** 多个动作（例如「从列表移除」「重试」）；与 action 可同时存在 */
   actions?: Array<{ label: string; onClick: () => void }>
-  /** true 时跳过 6 秒计时器：保存结果这类信息要一直留着 */
+  /** true 时跳过 6 秒计时器：需要用户处理或常驻的提示一直留着 */
   persist?: boolean
   /** 自定义存活时长（毫秒），优先于默认 6 秒 */
   ttl?: number
 }
+
+/** 手动保存成功的状态栏反馈保留时长（毫秒）；自动保存沿用常驻的「已自动保存 HH:MM」 */
+const MANUAL_SAVED_HOLD_MS = 3000
 
 /** 宿主 `/__doc` 提供的信息：页面不拿完整路径，只认文件名与元数据 */
 type HostDoc = {
@@ -632,10 +635,23 @@ export default function App() {
   /** 关窗三选一：宿主请求排队/显示中 */
   const [closeRequested, setCloseRequested] = useState(false)
   const [closeGuardOpen, setCloseGuardOpen] = useState(false)
-  /** 自动保存排队与状态（状态栏 chip） */
+  /** 自动保存排队与保存状态（状态栏 chip）：saved=自动保存成功，saved-manual=手动保存成功（短暂） */
   const [autoSaveScheduled, setAutoSaveScheduled] = useState(false)
-  const [autoSaveState, setAutoSaveState] = useState<'idle' | 'saved' | 'manual' | 'failed' | 'external'>('idle')
+  const [autoSaveState, setAutoSaveState] = useState<
+    'idle' | 'saved' | 'saved-manual' | 'manual' | 'failed' | 'external'
+  >('idle')
   const [autoSavedAt, setAutoSavedAt] = useState<number | null>(null)
+  const manualSavedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  /** 手动保存成功只在状态栏亮一会儿「已保存」，不弹底部 toast、不留常驻提示 */
+  const flashManualSaved = useCallback(() => {
+    if (manualSavedTimerRef.current) clearTimeout(manualSavedTimerRef.current)
+    setAutoSaveState('saved-manual')
+    setAutoSavedAt(Date.now())
+    manualSavedTimerRef.current = setTimeout(() => {
+      manualSavedTimerRef.current = null
+      setAutoSaveState((current) => (current === 'saved-manual' ? 'idle' : current))
+    }, MANUAL_SAVED_HOLD_MS)
+  }, [])
   /** 最近打开：宿主才有的列表；浏览器里保持 no-host，整段不渲染 */
   const [recent, setRecent] = useState<RecentState>({ kind: 'no-host' })
   const [recentStaleId, setRecentStaleId] = useState<string | null>(null)
@@ -801,13 +817,13 @@ export default function App() {
   const hostModeRef = useRef(false)
   /** 写回状态机：pendingIds + pendingHostSave + saving 是唯一一套 */
   const pendingIdsRef = useRef(new Set<number>())
-  /** 宿主写回队列（保存中再按一次只留最新一份） */
-  const pendingHostSave = useRef<{ text: string } | null>(null)
+  /** 宿主写回队列（保存中再按一次只留最新一份）；kind 区分手动保存与自动保存的状态栏反馈 */
+  const pendingHostSave = useRef<{ text: string; kind: 'manual' | 'auto' } | null>(null)
   /** 载入时的结构损失基线：只有这些结构以后才可能被拦 */
   const baselineLossesRef = useRef<Loss[]>([])
   /** 文件原文：源码模式在「未编辑」时显示它，保存成功后更新为刚写入的文本 */
   const rawTextRef = useRef<string | null>(null)
-  const sentTextRef = useRef<{ id: number; text: string; version?: number } | null>(null)
+  const sentTextRef = useRef<{ id: number; text: string; version?: number; kind: 'manual' | 'auto' } | null>(null)
   const contentVersionRef = useRef(0)
   const savedContentVersionRef = useRef(0)
   const lastResentVersionRef = useRef(-1)
@@ -960,7 +976,7 @@ export default function App() {
 
   const saveTimersRef = useRef(new Map<number, ReturnType<typeof setTimeout>>())
   const nextSaveIdRef = useRef(0)
-  const sendHostSaveRef = useRef<(text: string) => void>(() => {})
+  const sendHostSaveRef = useRef<(text: string, kind?: 'manual' | 'auto') => void>(() => {})
   const hostSaveSuccessRef = useRef<(id: number, payload: { mtime?: number }) => void>(() => {})
 
   /** 写回还没结束就切文档：等回包或超时再放行，避免旧回包清掉新文档的 dirty */
@@ -3716,7 +3732,7 @@ export default function App() {
     [cacheDirFor],
   )
 
-  /** 保存成功后的统一收尾：新句柄就是文档身份，基线更新，提示留下不消失 */
+  /** 保存成功后的统一收尾：新句柄就是文档身份，基线更新；成功反馈只进状态栏，不再弹 toast */
   const finishSaved = useCallback(
     (name: string, target: FileWriteTarget, normalized: string, withEol: string, keepLosses = false, expected?: { epoch: number; docId: number; path: string }) => {
       if (
@@ -3768,12 +3784,6 @@ export default function App() {
       }
       autoFailCountRef.current = 0
       setAutoSaveState('idle')
-      setNotice({
-        text: `已保存 ${name}`,
-        kind: 'info',
-        persist: true,
-        action: { label: '另存为', onClick: () => saveAsCopyRef.current() },
-      })
       try {
         persistDocKey(withEol)
       } catch {
@@ -3800,8 +3810,8 @@ export default function App() {
       await writeNode(file, withEol)
       finishSaved(name, { handle, name }, normalized, withEol)
       setActiveFile(file)
-      await refreshTree({ mode: 'adopt', activePath: file.path })
-      setNotice({ text: `已保存到 ${name}`, kind: 'info', persist: true })
+      // 保存成功只在状态栏反馈：不要把「已刷新：新增 1 个」当 toast 弹到页面底部
+      await refreshTree({ mode: 'adopt', activePath: file.path, announce: false })
       return true
     },
     [finishSaved, refreshTree, rootNames],
@@ -4053,7 +4063,7 @@ export default function App() {
         return
       }
       if (pending.target === 'saveAs') {
-        await performSaveAs(pending.normalized, pending.withEol)
+        if (await performSaveAs(pending.normalized, pending.withEol)) flashManualSaved()
         return
       }
       if (pending.target === 'switch' && hostDoc?.ready && hostDoc.writable) {
@@ -4065,9 +4075,13 @@ export default function App() {
       const ok = await performCommit(pending.normalized, pending.withEol, sourceMode)
       if (!ok) return
       if (pending.target === 'switch') performSwitch()
-      else pending.after?.()
+      else {
+        // 成功只在状态栏反馈；底部 toast 只留给失败、取消与无法确认落点
+        flashManualSaved()
+        pending.after?.()
+      }
     },
-    [hostDoc, performSaveAs, performCommit, performSwitch, sourceMode],
+    [flashManualSaved, hostDoc, performSaveAs, performCommit, performSwitch, sourceMode],
   )
 
   /** 保存路径的统一入口（导出不写盘，走同一判据但只提示）：先过差异门，确认后才真正写 */
@@ -4417,10 +4431,8 @@ export default function App() {
         // 取不到就按原 mtime 继续，写回失败还有草稿兜底
       }
       if (generation !== autoSaveGenerationRef.current || deletingRef.current || refreshingRef.current) return
-      sendHostSaveRef.current(normalized)
-      setAutoSaveState('saved')
-      setAutoSavedAt(Date.now())
-      autoFailCountRef.current = 0
+      // 等宿主回包成功后再由 applyHostSaveSuccess 写「已自动保存」；失败不谎报成功
+      sendHostSaveRef.current(normalized, 'auto')
       return
     }
 
@@ -4657,17 +4669,17 @@ export default function App() {
 
   /** 宿主文档：把一次写回发给宿主；同一时间只有一个 id 在飞 */
   const sendHostSave = useCallback(
-    (text: string) => {
+    (text: string, kind: 'manual' | 'auto' = 'manual') => {
       if (!host || !hostDoc?.ready || !hostDoc.writable) return
       if (pendingIdsRef.current.size > 0) {
         // 保存中再按一次：只记最新一份，回包后补发
-        pendingHostSave.current = { text }
+        pendingHostSave.current = { text, kind }
         return
       }
       const id = (nextSaveIdRef.current += 1)
       pendingIdsRef.current.add(id)
       savingRef.current = true
-      sentTextRef.current = { id, text, version: contentVersionRef.current }
+      sentTextRef.current = { id, text, version: contentVersionRef.current, kind }
       setSaving(true)
       setSaveError(null)
       // 只发正文，不带任何路径/文件名
@@ -4678,6 +4690,11 @@ export default function App() {
         saveTimersRef.current.delete(id)
         savingRef.current = pendingIdsRef.current.size > 0
         setSaving(false)
+        if (kind === 'auto') setAutoSaveState('failed')
+        else {
+          setAutoSaveState('idle')
+          setAutoSavedAt(null)
+        }
         setSaveError('保存超时：宿主 10 秒没有回应。改动还在，可以重试。')
         flushHostSaveWaiters()
       }, 10000)
@@ -4712,7 +4729,7 @@ export default function App() {
         const version = contentVersionRef.current
         if (version !== lastResentVersionRef.current) {
           lastResentVersionRef.current = version
-          pendingHostSave.current = { text: currentMarkdown() }
+          pendingHostSave.current = { text: currentMarkdown(), kind: sent.kind }
         }
         if (hostSaveWaitersRef.current.length === 0) {
           setNotice({ text: '保存回包前有新改动，正在补发。', kind: 'info' })
@@ -4740,13 +4757,19 @@ export default function App() {
       if (hostSwitchPendingRef.current) {
         hostSwitchPendingRef.current = false
         performSwitch()
+        return
       }
-      // 正在等切文档：不弹「已保存」，免得新文档上挂着旧文档的成功提示
+      // 正在等切文档：不把「已保存」留在旧文档或新文档上
       if (hostSaveWaitersRef.current.length === 0) {
-        setNotice({ text: `已保存到 ${hostDoc.fileName}`, kind: 'info', persist: true })
+        if (sent.kind === 'auto') {
+          setAutoSaveState('saved')
+          setAutoSavedAt(Date.now())
+        } else {
+          flashManualSaved()
+        }
       }
     },
-    [hostDoc, performSwitch, rememberDisk],
+    [flashManualSaved, hostDoc, performSwitch, rememberDisk],
   )
 
   useEffect(() => {
@@ -4807,12 +4830,20 @@ export default function App() {
         hostSaveSuccessRef.current(id, { mtime: data.mtime })
       } else {
         setSaving(false)
+        const failed = sentTextRef.current
+        if (failed?.id === id) {
+          if (failed.kind === 'auto') setAutoSaveState('failed')
+          else {
+            setAutoSaveState('idle')
+            setAutoSavedAt(null)
+          }
+        }
         setSaveError(hostErrorCopy(String(data.error ?? 'IO')))
       }
       // 保存中按过的那一次：用最新正文补发
       const queued = pendingHostSave.current
       pendingHostSave.current = null
-      if (queued) sendHostSaveRef.current(queued.text)
+      if (queued) sendHostSaveRef.current(queued.text, queued.kind)
       flushHostSaveWaiters()
     }
     return host.addEventListener(onMessage)
@@ -6579,13 +6610,15 @@ export default function App() {
             ? '自动保存排队中'
             : autoSaveState === 'saved'
               ? `已自动保存 ${new Date(autoSavedAt ?? Date.now()).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}`
-              : autoSaveState === 'manual'
-                ? '需手动保存'
-                : autoSaveState === 'failed'
-                  ? '自动保存失败'
-                  : autoSaveState === 'external'
-                    ? '文件已被外部修改'
-                    : undefined
+              : autoSaveState === 'saved-manual'
+                ? `已保存 ${new Date(autoSavedAt ?? Date.now()).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}`
+                : autoSaveState === 'manual'
+                  ? '需手动保存'
+                  : autoSaveState === 'failed'
+                    ? '自动保存失败'
+                    : autoSaveState === 'external'
+                      ? '文件已被外部修改'
+                      : undefined
         }
         autoSaveTone={
           autoSaveState === 'failed' || autoSaveState === 'external'

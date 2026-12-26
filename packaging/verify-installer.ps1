@@ -1,7 +1,7 @@
-# T2 验收：静默安装 → 校验文件/启动/回环 → 静默卸载 → 校验清理干净且用户数据还在。
+﻿# T2 验收：静默安装 → 校验文件/启动/回环 → 静默卸载 → 校验清理干净且用户数据还在。
 # 本沙箱的两个已知限制（见 packaging/README.md）：
 #   1) 默认 %TEMP% 对子进程不可写，NSIS 会以 exit 2 失败；脚本强制 TEMP/TMP 指向工作区 .tmp。
-#   2) HKCU 写入被环境吞掉、不可观测；注册项与快捷方式只报 UNVERIFIED，不报 FAIL。
+#   2) HKCU 写入被环境吞掉、不可观测；注册项、开始菜单与桌面快捷方式只报 UNVERIFIED，不报 FAIL。
 # 安装目录用 /D 指到工作区 .tmp\install-verify，避免写 %LOCALAPPDATA%\Programs（沙箱可能拒写）。
 param([string]$Setup = '', [switch]$PreflightOnly)
 
@@ -30,6 +30,8 @@ $instdir = Join-Path $root '.tmp\install-verify'
 $uninstKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Sidelight'
 $hklmKey = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Sidelight'
 $shortcut = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Sidelight.lnk'
+$desktopDir = [Environment]::GetFolderPath('Desktop')
+$desktopShortcut = if ($desktopDir) { Join-Path $desktopDir 'Sidelight.lnk' } else { '' }
 $userData = Join-Path $env:LOCALAPPDATA 'Sidelight'
 $marker = Join-Path $userData 'impl-b-userdata-marker.txt'
 
@@ -38,6 +40,10 @@ $script:unverified = 0
 function Pass([string]$msg) { Write-Host "PASS $msg" }
 function Fail([string]$msg) { Write-Host "FAIL $msg"; $script:failed++ }
 function Unverified([string]$msg) { Write-Host "UNVERIFIED $msg"; $script:unverified++ }
+function Normalize-FullPath([string]$value) {
+    if (-not $value) { return '' }
+    try { return [IO.Path]::GetFullPath($value) } catch { return $value }
+}
 
 # 1) 强制 TEMP/TMP 到工作区：默认 %TEMP% 对子进程不可写，NSIS 会以 exit 2 失败。
 $env:TEMP = Join-Path $root '.tmp\nsis-temp'
@@ -123,6 +129,21 @@ try {
     $markerWritten = $true
 } catch {
     Unverified ("用户数据 marker 写不进 {0}（受限环境）：{1}" -f $userData, $_.Exception.Message)
+}
+
+# 桌面快捷方式可观测性：本沙箱桌面对子进程不可写，NSIS 的 CreateShortcut 会被吞掉。
+# 验收进程能写桌面临时探针（写完立即删除）时才把「缺失」判 FAIL，否则记 UNVERIFIED。
+$desktopProbeOk = $false
+$desktopProbeNote = '取不到 Desktop 目录'
+if ($desktopDir -and (Test-Path -LiteralPath $desktopDir)) {
+    $desktopProbe = Join-Path $desktopDir ('.sidelight-verify-' + [guid]::NewGuid().ToString('N') + '.tmp')
+    try {
+        [IO.File]::WriteAllText($desktopProbe, 'probe')
+        Remove-Item -LiteralPath $desktopProbe -Force -ErrorAction SilentlyContinue
+        $desktopProbeOk = $true
+    } catch {
+        $desktopProbeNote = "桌面目录 $desktopDir 对验收进程不可写（本沙箱吞掉桌面写入）：$($_.Exception.Message)"
+    }
 }
 
 # 3) 静默安装到工作区（/D 必须是最后一个参数，且不加引号）
@@ -221,6 +242,39 @@ if ($vals) {
 $shortcutAfterInstall = Test-Path $shortcut
 if ($shortcutAfterInstall) { Pass '开始菜单快捷方式存在' } else { Unverified '开始菜单快捷方式不可观测（本沙箱写入被环境吞掉）' }
 
+# 5b) 桌面快捷方式：静默安装默认勾选，装后应存在且指向安装目录的 exe 与 ico。
+$desktopLinkAfterInstall = ($desktopShortcut -and (Test-Path -LiteralPath $desktopShortcut))
+if ($desktopLinkAfterInstall) {
+    $expectedTarget = Join-Path $instdir 'Sidelight.exe'
+    $expectedIcon = Join-Path $instdir 'sidelight.ico'
+    try {
+        $shell = New-Object -ComObject WScript.Shell
+        $lnk = $shell.CreateShortcut($desktopShortcut)
+        $rawTarget = [string]$lnk.TargetPath
+        $rawIcon = ([string]$lnk.IconLocation -split ',')[0]
+        $actualTarget = Normalize-FullPath $rawTarget
+        $actualIcon = Normalize-FullPath $rawIcon
+        $targetOk = $actualTarget -and [string]::Equals($actualTarget, (Normalize-FullPath $expectedTarget), [StringComparison]::OrdinalIgnoreCase)
+        $iconOk = $actualIcon -and [string]::Equals($actualIcon, (Normalize-FullPath $expectedIcon), [StringComparison]::OrdinalIgnoreCase)
+        if ($targetOk) {
+            Pass "桌面快捷方式目标正确：$desktopShortcut -> $actualTarget"
+        } else {
+            Fail "桌面快捷方式目标不对：$desktopShortcut -> [$actualTarget]（期望 $expectedTarget）"
+        }
+        if ($iconOk) {
+            Pass "桌面快捷方式图标正确：$actualIcon"
+        } else {
+            Fail "桌面快捷方式图标不对：[$actualIcon]（期望 $expectedIcon）"
+        }
+    } catch {
+        Unverified "桌面快捷方式存在但读不到目标/图标（COM 不可用）：$($_.Exception.Message)"
+    }
+} elseif ($desktopProbeOk) {
+    Fail "安装后桌面快捷方式不存在：$desktopShortcut"
+} else {
+    Unverified "桌面快捷方式不可观测（$desktopProbeNote）"
+}
+
 $hklmAfterInstall = Test-Path $hklmKey
 
 # 6) 静默卸载
@@ -239,6 +293,15 @@ if (-not (Test-Path $instdir)) {
 if ($null -eq $vals) { Unverified 'HKCU 卸载项删除不可观测（同上）' } elseif (-not (Test-Path $uninstKey)) { Pass 'HKCU 卸载项已删除' } else { Fail 'HKCU 卸载项仍在' }
 if ($shortcutAfterInstall) {
     if (Test-Path $shortcut) { Fail '开始菜单快捷方式仍在' } else { Pass '开始菜单快捷方式已删除' }
+}
+if ($desktopShortcut -and (Test-Path -LiteralPath $desktopShortcut)) {
+    Fail '桌面快捷方式仍在'
+} elseif ($desktopLinkAfterInstall) {
+    Pass '桌面快捷方式已删除'
+} elseif ($desktopProbeOk) {
+    Write-Host 'SKIP 桌面快捷方式删除：安装后没有观测到快捷方式（已记 FAIL）'
+} else {
+    Unverified '桌面快捷方式删除不可观测（同上）'
 }
 
 # 7) 用户数据保留 + 不写 HKLM
@@ -264,6 +327,14 @@ if ($writes -eq 10 -and $deletes -eq 4 -and $hklmWrites -eq 0 -and $hklmReads -g
     Pass "关联静态断言：10 条 HKCU\Software\Classes 写 / 4 条对称删 / 无 HKLM 写 / 保留 HKLM 读 / 无 UserChoice / 组件页 + Section /o"
 } else {
     Fail "关联静态断言失败：writes=$writes deletes=$deletes hklmWrite=$hklmWrites hklmRead=$hklmReads userChoice=$userChoice components=$components optional=$optionalSection"
+}
+$desktopSection = $nsiText.Contains('Section "创建桌面快捷方式" SEC_DESKTOP')
+$desktopCreate = ([regex]::Matches($nsiText, [regex]::Escape('CreateShortcut "$DESKTOP\Sidelight.lnk" "$INSTDIR\Sidelight.exe" "" "$INSTDIR\sidelight.ico" 0'))).Count
+$desktopDelete = ([regex]::Matches($nsiText, [regex]::Escape('Delete "$DESKTOP\Sidelight.lnk"'))).Count
+if ($desktopSection -and $desktopCreate -eq 1 -and $desktopDelete -eq 1) {
+    Pass '桌面快捷方式静态断言：默认勾选组件 / 目标 exe + 图标 ico 指向安装目录 / 卸载删除'
+} else {
+    Fail "桌面快捷方式静态断言失败：section=$desktopSection create=$desktopCreate delete=$desktopDelete"
 }
 
 $dry = Join-Path $root '.tmp\assoc-dryrun-setup.exe'
@@ -295,5 +366,5 @@ if ($script:failed -gt 0) {
     Write-Host "summary: $($script:failed) FAIL / $($script:unverified) UNVERIFIED"
     exit 1
 }
-Write-Host "summary: PASS（$($script:unverified) UNVERIFIED：HKCU/快捷方式在本沙箱不可观测）"
+Write-Host "summary: PASS（$($script:unverified) UNVERIFIED：HKCU/开始菜单/桌面快捷方式在本沙箱不可观测）"
 exit 0

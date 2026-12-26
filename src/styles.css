@@ -1635,35 +1635,69 @@ button:disabled {
   margin-top: 0;
 }
 
-/* 第 116 轮 B-242：发言者署名只给读屏与复制，视觉仍靠气泡底色区分（sr-only 六声明）。
-   禁 display:none / visibility:hidden / user-select:none：前两者会把文本从 innerText 与
-   AX 树里摘掉（读屏就白加了），后者会让复制丢前缀（`chat.test.ts` 有按块的机械门）。 */
+/* 发言者标签（issue #6）：从屏幕阅读器专用改成两种消息卡片上的可见抬头。
+   用户「你」、侧灯「侧灯」都是真实文本（读屏、复制、断样式都能分清），不只靠颜色。 */
 .rail-chat-speaker {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip-path: inset(50%);
-  white-space: nowrap;
+  display: block;
+  margin-bottom: 2px;
+  font-family: var(--font-ui);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: 0.04em;
+  color: var(--ink-soft);
 }
 
 .rail-chat-turn {
   margin: 0 0 8px;
-  padding: 7px 9px;
-  border-radius: 8px;
+  padding: 6px 10px 7px;
   font-size: 13px;
   line-height: 1.6;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+  color: var(--ink);
 }
 
+/* 用户：靠右的窄气泡（宽度随内容，最宽 85%）。中性 --panel 底 + 轮廓，
+   圆角在右下收尖；与侧灯的全宽卡片在位置、形状、边框上分开。 */
 .rail-chat-turn.is-user {
+  width: fit-content;
+  max-width: 85%;
+  margin-left: auto;
   background: var(--panel);
+  border: 1px solid var(--line-strong);
+  border-radius: 14px 14px 4px 14px;
 }
 
+.rail-chat-turn.is-user .rail-chat-speaker {
+  text-align: right;
+}
+
+/* 侧灯：全宽卡片，左侧 3px 强调线 + --accent-wash 浅色底，左侧圆角收小。 */
 .rail-chat-turn.is-assistant {
-  background: var(--paper-raised);
-  border: 1px solid var(--line);
+  width: 100%;
+  background: var(--accent-wash);
+  border-left: 3px solid var(--accent);
+  border-radius: 3px 10px 10px 3px;
+}
+
+/* 侧灯标签用强调色墨，并带一枚同色小圆点（圆点只是装饰，文字仍写明「侧灯」）。
+   批注卡里的追问复用同一对选择器（见下方 .thread-turn）。 */
+.rail-chat-turn.is-assistant .rail-chat-speaker,
+.thread-turn.thread-assistant .rail-chat-speaker {
+  color: var(--accent-ink);
+}
+
+.rail-chat-turn.is-assistant .rail-chat-speaker::before,
+.thread-turn.thread-assistant .rail-chat-speaker::before {
+  content: '';
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+  vertical-align: 1px;
 }
 
 .rail-chat-mock {
@@ -3363,11 +3397,37 @@ button:disabled {
 
 .thread-turn {
   margin: 0;
+  padding: 4px 8px 5px;
   font-size: 12px;
-  line-height: 1.65;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--ink);
 }
 
+/* issue #6：批注卡里的追问也有明确身份（ChatTurn.role），复用对话页签的两种语言：
+   用户靠右气泡、侧灯全宽左强调线卡片。卡片里更紧凑，标签插进气泡正文开头一行。 */
+.thread-turn .rail-chat-speaker {
+  display: inline;
+  margin: 0 2px 0 0;
+  line-height: inherit;
+}
 
+.thread-turn.thread-user {
+  align-self: flex-end;
+  width: fit-content;
+  max-width: 85%;
+  background: var(--panel);
+  border: 1px solid var(--line-strong);
+  border-radius: 10px 10px 3px 10px;
+}
+
+.thread-turn.thread-assistant {
+  align-self: stretch;
+  background: var(--accent-wash);
+  border-left: 3px solid var(--accent);
+  border-radius: 3px 8px 8px 3px;
+}
 
 .thread-typing {
   color: var(--ink-faint);

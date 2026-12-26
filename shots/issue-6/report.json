@@ -1,0 +1,713 @@
+{
+  "url": "http://localhost:5188/",
+  "failed": [],
+  "total": 68,
+  "passed": 68,
+  "results": [
+    {
+      "label": "S1 流式：出现 busy=true / aria-live=off，助手抬头为「侧灯」且占位是「…」",
+      "ok": true
+    },
+    {
+      "label": "S1 收流：aria-busy=false、aria-live=polite、2 条消息各 1 个标签",
+      "ok": true
+    },
+    {
+      "label": "S1 标签：用户「你」、助手「侧灯」，可见且非 sr-only",
+      "ok": true
+    },
+    {
+      "label": "S1 正文：剥掉标签后与输入逐字一致",
+      "ok": true
+    },
+    {
+      "label": "S2 换行：用户长消息的 DOM 文本保留 \\n、white-space=pre-wrap、高度多行",
+      "ok": true
+    },
+    {
+      "label": "S3 自动滚底：记录已溢出（scrollHeight>clientHeight）且贴底（余量<2px）",
+      "ok": true
+    },
+    {
+      "label": "S3 焦点：发送收尾后焦点仍在输入框",
+      "ok": true
+    },
+    {
+      "label": "S3 上翻后发送新提问：仍无条件滚到底",
+      "ok": true
+    },
+    {
+      "label": "S3 发送后新增 2 条（共 18 条），末条助手回复含「模拟回复」",
+      "ok": true
+    },
+    {
+      "label": "S4 键盘：.rail-chat-log 可聚焦（tabIndex=0）",
+      "ok": true
+    },
+    {
+      "label": "S4 键盘：Shift+Enter 换行不发送",
+      "ok": true
+    },
+    {
+      "label": "S5 AX：日志节点 role=log、name=对话记录、未 ignored",
+      "ok": true
+    },
+    {
+      "label": "S5 AX：日志子树含可见「你」「侧灯」文本节点",
+      "ok": true
+    },
+    {
+      "label": "S6 light/1440：用户右对齐窄气泡（fit-content ≤85%）、侧灯全宽左对齐",
+      "ok": true
+    },
+    {
+      "label": "S6 light/1440：位置以外还有底色/边框/圆角/标签的差异",
+      "ok": true
+    },
+    {
+      "label": "S6 light/1440：正文与标签对比度均 ≥4.5:1",
+      "ok": true
+    },
+    {
+      "label": "S6 light/1440：无横向溢出、输入框留在视口内、记录仍可滚动",
+      "ok": true
+    },
+    {
+      "label": "S6 dark/1440：用户右对齐窄气泡（fit-content ≤85%）、侧灯全宽左对齐",
+      "ok": true
+    },
+    {
+      "label": "S6 dark/1440：位置以外还有底色/边框/圆角/标签的差异",
+      "ok": true
+    },
+    {
+      "label": "S6 dark/1440：正文与标签对比度均 ≥4.5:1",
+      "ok": true
+    },
+    {
+      "label": "S6 dark/1440：无横向溢出、输入框留在视口内、记录仍可滚动",
+      "ok": true
+    },
+    {
+      "label": "S6 sepia/1440：用户右对齐窄气泡（fit-content ≤85%）、侧灯全宽左对齐",
+      "ok": true
+    },
+    {
+      "label": "S6 sepia/1440：位置以外还有底色/边框/圆角/标签的差异",
+      "ok": true
+    },
+    {
+      "label": "S6 sepia/1440：正文与标签对比度均 ≥4.5:1",
+      "ok": true
+    },
+    {
+      "label": "S6 sepia/1440：无横向溢出、输入框留在视口内、记录仍可滚动",
+      "ok": true
+    },
+    {
+      "label": "S6 light/1024：用户右对齐窄气泡（fit-content ≤85%）、侧灯全宽左对齐",
+      "ok": true
+    },
+    {
+      "label": "S6 light/1024：位置以外还有底色/边框/圆角/标签的差异",
+      "ok": true
+    },
+    {
+      "label": "S6 light/1024：正文与标签对比度均 ≥4.5:1",
+      "ok": true
+    },
+    {
+      "label": "S6 light/1024：无横向溢出、输入框留在视口内、记录仍可滚动",
+      "ok": true
+    },
+    {
+      "label": "S6 dark/1024：用户右对齐窄气泡（fit-content ≤85%）、侧灯全宽左对齐",
+      "ok": true
+    },
+    {
+      "label": "S6 dark/1024：位置以外还有底色/边框/圆角/标签的差异",
+      "ok": true
+    },
+    {
+      "label": "S6 dark/1024：正文与标签对比度均 ≥4.5:1",
+      "ok": true
+    },
+    {
+      "label": "S6 dark/1024：无横向溢出、输入框留在视口内、记录仍可滚动",
+      "ok": true
+    },
+    {
+      "label": "S6 sepia/1024：用户右对齐窄气泡（fit-content ≤85%）、侧灯全宽左对齐",
+      "ok": true
+    },
+    {
+      "label": "S6 sepia/1024：位置以外还有底色/边框/圆角/标签的差异",
+      "ok": true
+    },
+    {
+      "label": "S6 sepia/1024：正文与标签对比度均 ≥4.5:1",
+      "ok": true
+    },
+    {
+      "label": "S6 sepia/1024：无横向溢出、输入框留在视口内、记录仍可滚动",
+      "ok": true
+    },
+    {
+      "label": "S7 light/1440：追问有 2 条（用户 + 侧灯），可见标签「你」「侧灯」",
+      "ok": true
+    },
+    {
+      "label": "S7 light/1440：用户气泡靠右且 ≤85%，侧灯卡片撑满线程宽度",
+      "ok": true
+    },
+    {
+      "label": "S7 light/1440：追问两种身份在底色/左线/圆角/标签上不同",
+      "ok": true
+    },
+    {
+      "label": "S7 light/1440：追问正文与标签对比度均 ≥4.5:1",
+      "ok": true
+    },
+    {
+      "label": "S7 light/1440：批注卡不横向溢出、不丢 role/tabIndex/aria-label",
+      "ok": true
+    },
+    {
+      "label": "S7 dark/1440：追问有 2 条（用户 + 侧灯），可见标签「你」「侧灯」",
+      "ok": true
+    },
+    {
+      "label": "S7 dark/1440：用户气泡靠右且 ≤85%，侧灯卡片撑满线程宽度",
+      "ok": true
+    },
+    {
+      "label": "S7 dark/1440：追问两种身份在底色/左线/圆角/标签上不同",
+      "ok": true
+    },
+    {
+      "label": "S7 dark/1440：追问正文与标签对比度均 ≥4.5:1",
+      "ok": true
+    },
+    {
+      "label": "S7 dark/1440：批注卡不横向溢出、不丢 role/tabIndex/aria-label",
+      "ok": true
+    },
+    {
+      "label": "S7 sepia/1440：追问有 2 条（用户 + 侧灯），可见标签「你」「侧灯」",
+      "ok": true
+    },
+    {
+      "label": "S7 sepia/1440：用户气泡靠右且 ≤85%，侧灯卡片撑满线程宽度",
+      "ok": true
+    },
+    {
+      "label": "S7 sepia/1440：追问两种身份在底色/左线/圆角/标签上不同",
+      "ok": true
+    },
+    {
+      "label": "S7 sepia/1440：追问正文与标签对比度均 ≥4.5:1",
+      "ok": true
+    },
+    {
+      "label": "S7 sepia/1440：批注卡不横向溢出、不丢 role/tabIndex/aria-label",
+      "ok": true
+    },
+    {
+      "label": "S7 light/1024：追问有 2 条（用户 + 侧灯），可见标签「你」「侧灯」",
+      "ok": true
+    },
+    {
+      "label": "S7 light/1024：用户气泡靠右且 ≤85%，侧灯卡片撑满线程宽度",
+      "ok": true
+    },
+    {
+      "label": "S7 light/1024：追问两种身份在底色/左线/圆角/标签上不同",
+      "ok": true
+    },
+    {
+      "label": "S7 light/1024：追问正文与标签对比度均 ≥4.5:1",
+      "ok": true
+    },
+    {
+      "label": "S7 light/1024：批注卡不横向溢出、不丢 role/tabIndex/aria-label",
+      "ok": true
+    },
+    {
+      "label": "S7 dark/1024：追问有 2 条（用户 + 侧灯），可见标签「你」「侧灯」",
+      "ok": true
+    },
+    {
+      "label": "S7 dark/1024：用户气泡靠右且 ≤85%，侧灯卡片撑满线程宽度",
+      "ok": true
+    },
+    {
+      "label": "S7 dark/1024：追问两种身份在底色/左线/圆角/标签上不同",
+      "ok": true
+    },
+    {
+      "label": "S7 dark/1024：追问正文与标签对比度均 ≥4.5:1",
+      "ok": true
+    },
+    {
+      "label": "S7 dark/1024：批注卡不横向溢出、不丢 role/tabIndex/aria-label",
+      "ok": true
+    },
+    {
+      "label": "S7 sepia/1024：追问有 2 条（用户 + 侧灯），可见标签「你」「侧灯」",
+      "ok": true
+    },
+    {
+      "label": "S7 sepia/1024：用户气泡靠右且 ≤85%，侧灯卡片撑满线程宽度",
+      "ok": true
+    },
+    {
+      "label": "S7 sepia/1024：追问两种身份在底色/左线/圆角/标签上不同",
+      "ok": true
+    },
+    {
+      "label": "S7 sepia/1024：追问正文与标签对比度均 ≥4.5:1",
+      "ok": true
+    },
+    {
+      "label": "S7 sepia/1024：批注卡不横向溢出、不丢 role/tabIndex/aria-label",
+      "ok": true
+    },
+    {
+      "label": "全程 0 pageerror / 0 console.error",
+      "ok": true
+    }
+  ],
+  "themeTable": [
+    {
+      "theme": "light",
+      "width": 1440,
+      "bodyUC": 14.12,
+      "bodyAC": 14.12,
+      "labelUC": 5.84,
+      "labelAC": 7.4,
+      "userBg": "rgb(241, 238, 230)",
+      "assistantBg": "rgb(232, 240, 237)",
+      "userLabel": "rgb(86, 92, 97)",
+      "assistantLabel": "rgb(35, 84, 77)"
+    },
+    {
+      "theme": "dark",
+      "width": 1440,
+      "bodyUC": 13.73,
+      "bodyAC": 11.02,
+      "labelUC": 7.54,
+      "labelAC": 7.67,
+      "userBg": "rgb(25, 28, 32)",
+      "assistantBg": "rgb(34, 48, 46)",
+      "userLabel": "rgb(168, 173, 175)",
+      "assistantLabel": "rgb(156, 203, 194)"
+    },
+    {
+      "theme": "sepia",
+      "width": 1440,
+      "bodyUC": 10.19,
+      "bodyAC": 9.99,
+      "labelUC": 4.99,
+      "labelAC": 6.53,
+      "userBg": "rgb(239, 226, 201)",
+      "assistantBg": "rgb(238, 224, 194)",
+      "userLabel": "rgb(107, 93, 72)",
+      "assistantLabel": "rgb(100, 71, 31)"
+    },
+    {
+      "theme": "light",
+      "width": 1024,
+      "bodyUC": 14.12,
+      "bodyAC": 14.12,
+      "labelUC": 5.84,
+      "labelAC": 7.4,
+      "userBg": "rgb(241, 238, 230)",
+      "assistantBg": "rgb(232, 240, 237)",
+      "userLabel": "rgb(86, 92, 97)",
+      "assistantLabel": "rgb(35, 84, 77)"
+    },
+    {
+      "theme": "dark",
+      "width": 1024,
+      "bodyUC": 13.73,
+      "bodyAC": 11.02,
+      "labelUC": 7.54,
+      "labelAC": 7.67,
+      "userBg": "rgb(25, 28, 32)",
+      "assistantBg": "rgb(34, 48, 46)",
+      "userLabel": "rgb(168, 173, 175)",
+      "assistantLabel": "rgb(156, 203, 194)"
+    },
+    {
+      "theme": "sepia",
+      "width": 1024,
+      "bodyUC": 10.19,
+      "bodyAC": 9.99,
+      "labelUC": 4.99,
+      "labelAC": 6.53,
+      "userBg": "rgb(239, 226, 201)",
+      "assistantBg": "rgb(238, 224, 194)",
+      "userLabel": "rgb(107, 93, 72)",
+      "assistantLabel": "rgb(100, 71, 31)"
+    }
+  ],
+  "themeThread": [
+    {
+      "theme": "light",
+      "width": 1440,
+      "bodyUC": 14.12,
+      "bodyAC": 14.12,
+      "labelUC": 5.84,
+      "labelAC": 7.4
+    },
+    {
+      "theme": "dark",
+      "width": 1440,
+      "bodyUC": 13.73,
+      "bodyAC": 11.02,
+      "labelUC": 7.54,
+      "labelAC": 7.67
+    },
+    {
+      "theme": "sepia",
+      "width": 1440,
+      "bodyUC": 10.19,
+      "bodyAC": 9.99,
+      "labelUC": 4.99,
+      "labelAC": 6.53
+    },
+    {
+      "theme": "light",
+      "width": 1024,
+      "bodyUC": 14.12,
+      "bodyAC": 14.12,
+      "labelUC": 5.84,
+      "labelAC": 7.4
+    },
+    {
+      "theme": "dark",
+      "width": 1024,
+      "bodyUC": 13.73,
+      "bodyAC": 11.02,
+      "labelUC": 7.54,
+      "labelAC": 7.67
+    },
+    {
+      "theme": "sepia",
+      "width": 1024,
+      "bodyUC": 10.19,
+      "bodyAC": 9.99,
+      "labelUC": 4.99,
+      "labelAC": 6.53
+    }
+  ],
+  "timeline": [
+    {
+      "kind": "start",
+      "busy": "false",
+      "live": "polite",
+      "count": 0,
+      "lastAssistant": null
+    },
+    {
+      "kind": "mut",
+      "busy": "true",
+      "live": "off",
+      "count": 2,
+      "lastAssistant": {
+        "label": "侧灯",
+        "body": "…"
+      }
+    },
+    {
+      "kind": "mut",
+      "busy": "true",
+      "live": "off",
+      "count": 2,
+      "lastAssistant": {
+        "label": "侧灯",
+        "body": "（模拟"
+      }
+    },
+    {
+      "kind": "mut",
+      "busy": "true",
+      "live": "off",
+      "count": 2,
+      "lastAssistant": {
+        "label": "侧灯",
+        "body": "（模拟回复）"
+      }
+    },
+    {
+      "kind": "mut",
+      "busy": "true",
+      "live": "off",
+      "count": 2,
+      "lastAssistant": {
+        "label": "侧灯",
+        "body": "（模拟回复）你问的"
+      }
+    },
+    {
+      "kind": "mut",
+      "busy": "true",
+      "live": "off",
+      "count": 2,
+      "lastAssistant": {
+        "label": "侧灯",
+        "body": "（模拟回复）你问的是「帮"
+      }
+    },
+    {
+      "kind": "mut",
+      "busy": "true",
+      "live": "off",
+      "count": 2,
+      "lastAssistant": {
+        "label": "侧灯",
+        "body": "（模拟回复）你问的是「帮我看这"
+      }
+    },
+    {
+      "kind": "mut",
+      "busy": "true",
+      "live": "off",
+      "count": 2,
+      "lastAssistant": {
+        "label": "侧灯",
+        "body": "（模拟回复）你问的是「帮我看这一段」"
+      }
+    },
+    {
+      "kind": "mut",
+      "busy": "true",
+      "live": "off",
+      "count": 2,
+      "lastAssistant": {
+        "label": "侧灯",
+        "body": "（模拟回复）你问的是「帮我看这一段」。现在"
+      }
+    },
+    {
+      "kind": "mut",
+      "busy": "true",
+      "live": "off",
+      "count": 2,
+      "lastAssistant": {
+        "label": "侧灯",
+        "body": "（模拟回复）你问的是「帮我看这一段」。现在还没有"
+      }
+    },
+    {
+      "kind": "mut",
+      "busy": "true",
+      "live": "off",
+      "count": 2,
+      "lastAssistant": {
+        "label": "侧灯",
+        "body": "（模拟回复）你问的是「帮我看这一段」。现在还没有填 A"
+      }
+    },
+    {
+      "kind": "mut",
+      "busy": "true",
+      "live": "off",
+      "count": 2,
+      "lastAssistant": {
+        "label": "侧灯",
+        "body": "（模拟回复）你问的是「帮我看这一段」。现在还没有填 API"
+      }
+    },
+    {
+      "kind": "mut",
+      "busy": "true",
+      "live": "off",
+      "count": 2,
+      "lastAssistant": {
+        "label": "侧灯",
+        "body": "（模拟回复）你问的是「帮我看这一段」。现在还没有填 API Key"
+      }
+    },
+    {
+      "kind": "mut",
+      "busy": "true",
+      "live": "off",
+      "count": 2,
+      "lastAssistant": {
+        "label": "侧灯",
+        "body": "（模拟回复）你问的是「帮我看这一段」。现在还没有填 API Key，等接"
+      }
+    },
+    {
+      "kind": "mut",
+      "busy": "true",
+      "live": "off",
+      "count": 2,
+      "lastAssistant": {
+        "label": "侧灯",
+        "body": "（模拟回复）你问的是「帮我看这一段」。现在还没有填 API Key，等接上模型"
+      }
+    },
+    {
+      "kind": "mut",
+      "busy": "true",
+      "live": "off",
+      "count": 2,
+      "lastAssistant": {
+        "label": "侧灯",
+        "body": "（模拟回复）你问的是「帮我看这一段」。现在还没有填 API Key，等接上模型后这里"
+      }
+    },
+    {
+      "kind": "mut",
+      "busy": "true",
+      "live": "off",
+      "count": 2,
+      "lastAssistant": {
+        "label": "侧灯",
+        "body": "（模拟回复）你问的是「帮我看这一段」。现在还没有填 API Key，等接上模型后这里会是真"
+      }
+    },
+    {
+      "kind": "mut",
+      "busy": "true",
+      "live": "off",
+      "count": 2,
+      "lastAssistant": {
+        "label": "侧灯",
+        "body": "（模拟回复）你问的是「帮我看这一段」。现在还没有填 API Key，等接上模型后这里会是真实回答"
+      }
+    },
+    {
+      "kind": "mut",
+      "busy": "false",
+      "live": "polite",
+      "count": 2,
+      "lastAssistant": {
+        "label": "侧灯",
+        "body": "（模拟回复）你问的是「帮我看这一段」。现在还没有填 API Key，等接上模型后这里会是真实回答。"
+      }
+    }
+  ],
+  "pageErrors": [],
+  "s1": {
+    "turns": [
+      {
+        "role": "user",
+        "text": "你帮我看这一段",
+        "body": "帮我看这一段",
+        "label": "你",
+        "labelCount": 1,
+        "width": 100,
+        "height": 53.98,
+        "left": 1328,
+        "right": 1428,
+        "top": 222.19,
+        "bg": "rgb(241, 238, 230)",
+        "color": "rgb(29, 32, 35)",
+        "borderLeftWidth": "1px",
+        "borderLeftColor": "rgb(213, 205, 189)",
+        "borderTopWidth": "1px",
+        "radius": "14px 14px 4px",
+        "whiteSpace": "pre-wrap",
+        "overflowWrap": "anywhere",
+        "labelStyle": {
+          "color": "rgb(86, 92, 97)",
+          "display": "block",
+          "position": "static",
+          "visibility": "visible",
+          "textAlign": "right",
+          "w": 78,
+          "h": 16.19
+        }
+      },
+      {
+        "role": "assistant",
+        "text": "侧灯（模拟回复）你问的是「帮我看这一段」。现在还没有填 API Key，等接上模型后这里会是真实回答。",
+        "body": "（模拟回复）你问的是「帮我看这一段」。现在还没有填 API Key，等接上模型后这里会是真实回答。",
+        "label": "侧灯",
+        "labelCount": 1,
+        "width": 308,
+        "height": 93.58,
+        "left": 1120,
+        "right": 1428,
+        "top": 284.17,
+        "bg": "rgb(232, 240, 237)",
+        "color": "rgb(29, 32, 35)",
+        "borderLeftWidth": "3px",
+        "borderLeftColor": "rgb(43, 109, 100)",
+        "borderTopWidth": "0px",
+        "radius": "3px 10px 10px 3px",
+        "whiteSpace": "pre-wrap",
+        "overflowWrap": "anywhere",
+        "labelStyle": {
+          "color": "rgb(35, 84, 77)",
+          "display": "block",
+          "position": "static",
+          "visibility": "visible",
+          "textAlign": "start",
+          "w": 285,
+          "h": 16.19
+        }
+      }
+    ],
+    "log": {
+      "role": "log",
+      "label": "对话记录",
+      "live": "polite",
+      "busy": "false",
+      "tabIndex": 0,
+      "clientWidth": 308,
+      "clientHeight": 164,
+      "scrollHeight": 164,
+      "scrollTop": 0,
+      "scrollWidth": 308,
+      "left": 1120,
+      "right": 1428,
+      "contentLeft": 1120,
+      "contentRight": 1428,
+      "overflowY": "auto"
+    }
+  },
+  "s4": {
+    "count": 18,
+    "bottomGap2": 0,
+    "input": {
+      "top": 836.19,
+      "bottom": 880.19,
+      "h": 44
+    },
+    "log": {
+      "role": "log",
+      "label": "对话记录",
+      "live": "polite",
+      "busy": "false",
+      "tabIndex": 0,
+      "clientWidth": 298,
+      "clientHeight": 600,
+      "scrollHeight": 1514,
+      "scrollTop": 914,
+      "scrollWidth": 298,
+      "left": 1110,
+      "right": 1418,
+      "contentLeft": 1110,
+      "contentRight": 1408,
+      "overflowY": "auto"
+    }
+  },
+  "screenshots": [
+    "shots/issue-6/chat-light-1440.png",
+    "shots/issue-6/chat-light-1024.png",
+    "shots/issue-6/chat-dark-1440.png",
+    "shots/issue-6/chat-dark-1024.png",
+    "shots/issue-6/chat-sepia-1440.png",
+    "shots/issue-6/chat-sepia-1024.png",
+    "shots/issue-6/thread-light-1440.png",
+    "shots/issue-6/thread-light-1024.png",
+    "shots/issue-6/thread-dark-1440.png",
+    "shots/issue-6/thread-dark-1024.png",
+    "shots/issue-6/thread-sepia-1440.png",
+    "shots/issue-6/thread-sepia-1024.png"
+  ]
+}

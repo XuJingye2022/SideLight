@@ -63,7 +63,13 @@ export function StatusBar({
           </span>
         )}
         {autoSaveLabel && (
-          <span className={`status-chip auto-save-chip auto-save-${autoSaveTone}`} title="停笔 2 秒自动保存；有格式损失时只提示">
+          <span
+            className={`status-chip auto-save-chip auto-save-${autoSaveTone}`}
+            role="status"
+            aria-live="polite"
+            aria-atomic="true"
+            title="停笔 2 秒自动保存；有格式损失时只提示"
+          >
             {autoSaveLabel}
           </span>
         )}

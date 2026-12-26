@@ -154,6 +154,12 @@ do_copy:
   WriteRegDWORD HKCU "${UNINST_KEY}" "NoRepair" 1
 SectionEnd
 
+; Desktop shortcut: selected by default, but the user can clear it on the components page.
+; A regular section (not "/o") also runs on silent install; unchecking it creates no link.
+Section "创建桌面快捷方式" SEC_DESKTOP
+  CreateShortcut "$DESKTOP\Sidelight.lnk" "$INSTDIR\Sidelight.exe" "" "$INSTDIR\sidelight.ico" 0
+SectionEnd
+
 ; Optional .md association: the section is unselected by default, so a silent install never writes it.
 ; Only HKCU Software\Classes: no machine-wide writes, no per-user association lists, no default handler.
 Section /o "在「打开方式」中加入 Sidelight" SEC_ASSOC
@@ -186,12 +192,14 @@ Section /o "在「打开方式」中加入 Sidelight" SEC_ASSOC
 SectionEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
+  !insertmacro MUI_DESCRIPTION_TEXT ${SEC_DESKTOP} "在桌面创建 Sidelight 快捷方式。"
   !insertmacro MUI_DESCRIPTION_TEXT ${SEC_ASSOC} "在资源管理器的「打开方式」列表中加入 Sidelight。不改变 .md 的默认程序。"
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 
 Section "Uninstall"
   Call un.CheckRunning
   Delete "$SMPROGRAMS\Sidelight.lnk"
+  Delete "$DESKTOP\Sidelight.lnk"
   ; Uninstall removes only the files this installer wrote. A recursive RMDir here
   ; wiped the whole install directory, including unrelated files when the user
   ; pointed the directory page at an existing folder.

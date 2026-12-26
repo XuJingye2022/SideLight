@@ -525,6 +525,9 @@ export function MarginRail({
             <div className="thread">
               {annotation.thread.map((turn, index) => (
                 <p key={index} className={`thread-turn thread-${turn.role}`}>
+                  {/* issue #6：批注卡里的追问也有明确身份（annotations.ts 的 ChatTurn.role）。
+                      复用对话页签的发言者标签与气泡语言；不读 chat.ts，避免把懒加载 chunk 拉进常驻包。 */}
+                  <span className="rail-chat-speaker">{turn.role === 'user' ? '你' : '侧灯'}</span>{' '}
                   {turn.text ? <InlineText text={threadText(turn)} /> : <span className="thread-typing">…</span>}
                 </p>
               ))}
