@@ -231,7 +231,7 @@ frontmatter、脚注定义、行内 HTML 与公式逐字节保真。表格只在
 - [AGENTS.md](AGENTS.md)：仓库纪律与门禁（内部协作也照此）。
 - [GLOSSARY.md](GLOSSARY.md)：正文、批注、大纲等领域词。
 - [docs/adr/](docs/adr/)：架构决策记录（0001–0017）。
-- [LICENSE](LICENSE)：MIT。
+- [LICENSE](LICENSE)：MITNC-1.0（MIT + NO CLAUDE）。
 
 ## 下一步
 
