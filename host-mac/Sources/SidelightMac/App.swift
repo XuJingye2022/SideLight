@@ -36,7 +36,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     private var allowClose = false
     private var closePending = false
     private var closeTimer: Timer?
-    private var gitRepoRoot: String?
     private var gitBusy = false
     private let gitQueue = DispatchQueue(label: "com.sidelight.git", qos: .userInitiated)
 
@@ -375,11 +374,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
                 send(["v": 1, "type": "open-result", "id": id, "ok": false, "error": "OPEN_FAILED"])
             }
 
-        case "git-open-repo", "git-status", "git-commit", "git-pull", "git-push":
+        case "git-inspect", "git-init", "git-commit", "git-pull", "git-push":
             handleGitMessage(type: type, id: id, body: body)
 
         case "close-answer":
             handleCloseAnswer(body)
+
+        case "workspace-open", "workspace-restore", "workspace-list", "workspace-read", "workspace-write", "workspace-create", "workspace-delete", "workspace-rename", "workspace-stat", "workspace-same":
+            send(MacWorkspace.handle(type: type, id: id, body: body))
 
         case "forget":
             closePending = false
@@ -398,76 +400,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     // MARK: local Git
 
     private func handleGitMessage(type: String, id: String, body: [String: Any]) {
-        let responseType = type == "git-open-repo" ? "git-repo-result" : "\(type)-result"
+        let responseType = "\(type)-result"
+        let allowed = ["git-inspect", "git-init", "git-commit", "git-pull", "git-push"]
+        guard allowed.contains(type) else {
+            send(MacGit.reply(type: type, id: id, outcome: MacGitOutcome(error: "BAD_REQUEST")))
+            return
+        }
+        // 只读 token，不读 body 里的 path / command / remote / args 之类字段；目标只能是当前工作区根。
+        let token = body["token"] as? String
+        guard let root = MacWorkspaceStore.shared.root(for: token), !root.isEmpty else {
+            send(MacGit.reply(type: type, id: id, outcome: MacGitOutcome(error: "BAD_TOKEN")))
+            return
+        }
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: root, isDirectory: &isDir), isDir.boolValue else {
+            send(MacGit.reply(type: type, id: id, outcome: MacGitOutcome(error: "WORKSPACE_GONE", detailRoot: root)))
+            return
+        }
         guard !gitBusy else {
-            sendGitResult(type: responseType, id: id, error: "BUSY", detail: nil, extra: nil)
+            send(MacGit.reply(type: type, id: id, outcome: MacGitOutcome(error: "BUSY", detailRoot: root)))
             return
         }
         gitBusy = true
-
-        if type == "git-open-repo" {
-            let panel = NSOpenPanel()
-            panel.canChooseDirectories = true
-            panel.canChooseFiles = false
-            panel.allowsMultipleSelection = false
-            panel.canCreateDirectories = false
-            panel.prompt = "选择"
-            panel.message = "选择 Git 仓库"
-            guard panel.runModal() == .OK, let url = panel.url else {
-                finishGit(type: responseType, id: id, error: "CANCELLED", detail: nil, extra: nil)
-                return
-            }
-            let startDir = url.path
-            gitQueue.async { [weak self] in
-                let resolved = MacGit.resolveRepo(startDir: startDir)
-                if let root = resolved.root {
-                    // 打开时先尽力写入；失败不阻止浏览，提交前会再次检查并拒绝。
-                    _ = MacGit.ensureSidelightExcluded(repoRoot: root)
-                }
-                DispatchQueue.main.async {
-                    guard let self = self else { return }
-                    if let error = resolved.error {
-                        self.finishGit(type: responseType, id: id, error: error, detail: resolved.detail, extra: nil)
-                        return
-                    }
-                    guard let root = resolved.root else {
-                        self.finishGit(type: responseType, id: id, error: "NOT_A_REPO", detail: nil, extra: nil)
-                        return
-                    }
-                    self.gitRepoRoot = root
-                    self.finishGit(type: responseType, id: id, error: nil, detail: nil, extra: ["repoName": MacGit.repoDisplayName(root)])
-                }
-            }
-            return
-        }
-
-        guard let root = gitRepoRoot else {
-            finishGit(type: responseType, id: id, error: "NO_REPO", detail: nil, extra: nil)
-            return
-        }
-        let message = body["message"] as? String
+        let message: String? = type == "git-commit" ? body["message"] as? String : nil
         gitQueue.async { [weak self] in
-            let outcome = MacGit.perform(type: type, root: root, message: message)
+            let outcome = MacGit.perform(type: type, workspaceRoot: root, message: message)
             DispatchQueue.main.async {
                 guard let self = self else { return }
-                self.finishGit(type: responseType, id: id, error: outcome.error, detail: outcome.detail, extra: outcome.extra)
+                self.gitBusy = false
+                self.send(MacGit.reply(type: type, id: id, outcome: outcome))
             }
         }
-    }
-
-    private func finishGit(type: String, id: String, error: String?, detail: String?, extra: [String: Any]?) {
-        gitBusy = false
-        sendGitResult(type: type, id: id, error: error, detail: detail, extra: extra)
-    }
-
-    private func sendGitResult(type: String, id: String, error: String?, detail: String?, extra: [String: Any]?) {
-        var payload: [String: Any] = ["v": 1, "type": type, "id": id, "ok": error == nil]
-        if let error = error { payload["error"] = error }
-        if let safe = MacGit.sanitizeDetail(detail, repoRoot: gitRepoRoot) { payload["detail"] = safe }
-        if let extra = extra {
-            for (key, value) in extra { payload[key] = value }
-        }
-        send(payload)
     }
 
     // MARK: close guard
@@ -550,7 +513,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     }
 }
 
-// MARK: - Local Git helper
+// MARK: - Local Git helper（工作区 token 版）
 
 private struct MacGitProcessResult {
     let exitCode: Int32
@@ -595,20 +558,33 @@ private struct MacGitStatus {
     let branch: String?
     let branchState: String
     let upstream: String?
+    let upstreamGone: Bool
     let ahead: Int
     let behind: Int
     let files: [[String: Any]]
+    let conflicts: [[String: Any]]
+    let staged: [[String: Any]]
+    let modified: [[String: Any]]
+    let untracked: [[String: Any]]
 }
 
 private struct MacGitOutcome {
     let error: String?
     let detail: String?
     let extra: [String: Any]?
+    let detailRoot: String?
+
+    init(error: String? = nil, detail: String? = nil, extra: [String: Any]? = nil, detailRoot: String? = nil) {
+        self.error = error
+        self.detail = detail
+        self.extra = extra
+        self.detailRoot = detailRoot
+    }
 }
 
 /// 只调用本机 Git（`/usr/bin/env git`），参数按数组直接传给 Process（不经过 shell）。
-/// 仓库来自 NSOpenPanel；页面不能传仓库路径、远程地址、分支名或任意参数。
-/// 应用不打包、不下载、不安装 Git；认证交给系统 Git 凭据管理器，不存 token/密码。
+/// 目标只能是当前工作区：页面只发 workspace token，宿主从 MacWorkspaceStore 解析根路径；
+/// 不接受页面传路径、命令、远程地址或参数。不打包、不下载、不安装 Git；认证交给系统 Git 凭据管理器。
 private enum MacGit {
     static let timeoutMs = 30_000
     static let maxOutputBytes = 512 * 1024
@@ -621,6 +597,10 @@ private enum MacGit {
         process.arguments = ["git"] + arguments
         process.currentDirectoryURL = URL(fileURLWithPath: workingDirectory, isDirectory: true)
         var environment = ProcessInfo.processInfo.environment
+        // 宿主环境里的 GIT_DIR 之类变量不能把目标改到别处；目标只能是 workingDirectory（当前工作区）。
+        for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE"] {
+            environment.removeValue(forKey: key)
+        }
         environment["GIT_TERMINAL_PROMPT"] = "0"
         environment["LC_ALL"] = "C"
         environment["LANG"] = "C"
@@ -712,20 +692,14 @@ private enum MacGit {
         }
     }
 
-    static func resolveRepo(startDir: String) -> (root: String?, error: String?, detail: String?) {
-        let result = runGit(startDir, ["rev-parse", "--show-toplevel"])
-        if result.notFound { return (nil, "GIT_NOT_FOUND", nil) }
-        if result.timedOut { return (nil, "TIMEOUT", nil) }
-        if result.exitCode != 0 { return (nil, "NOT_A_REPO", combine(result)) }
-        if result.stdoutTruncated { return (nil, "OUTPUT_TOO_LARGE", nil) }
-        let raw = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty else { return (nil, "NOT_A_REPO", nil) }
-        let url = URL(fileURLWithPath: raw, isDirectory: true).standardizedFileURL
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), isDirectory.boolValue else {
-            return (nil, "NOT_A_REPO", nil)
-        }
-        return (url.path, nil, nil)
+    static func normalizePath(_ path: String) -> String {
+        var text = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL.path
+        while text.count > 1 && text.hasSuffix("/") { text.removeLast() }
+        return text
+    }
+
+    static func pathsEqual(_ a: String, _ b: String) -> Bool {
+        return normalizePath(a).lowercased() == normalizePath(b).lowercased()
     }
 
     static func repoDisplayName(_ root: String) -> String {
@@ -791,9 +765,11 @@ private enum MacGit {
         }
         // 回包只给仓库名与相对状态；诊断文本里偶然出现的仓库根绝对路径也替换掉。
         if let root = repoRoot, !root.isEmpty {
-            text = text.replacingOccurrences(of: root, with: "<仓库>", options: [.caseInsensitive])
-            let slashRoot = root.replacingOccurrences(of: "\\", with: "/")
-            if slashRoot != root {
+            var trimmed = root
+            while trimmed.count > 1 && trimmed.hasSuffix("/") { trimmed.removeLast() }
+            text = text.replacingOccurrences(of: trimmed, with: "<仓库>", options: [.caseInsensitive])
+            let slashRoot = trimmed.replacingOccurrences(of: "\\", with: "/")
+            if slashRoot != trimmed {
                 text = text.replacingOccurrences(of: slashRoot, with: "<仓库>", options: [.caseInsensitive])
             }
         }
@@ -818,152 +794,308 @@ private enum MacGit {
         return nil
     }
 
-    static func perform(type: String, root: String, message: String?) -> MacGitOutcome {
-        switch type {
-        case "git-status":
-            return status(root: root)
-        case "git-commit":
-            return commit(root: root, rawMessage: message)
-        case "git-pull":
-            return remote(root: root, arguments: ["pull", "--ff-only"], pull: true)
-        case "git-push":
-            return remote(root: root, arguments: ["push"], pull: false)
-        default:
-            return MacGitOutcome(error: "GIT_FAILED", detail: nil, extra: nil)
+    static func reply(type: String, id: String, outcome: MacGitOutcome) -> [String: Any] {
+        var payload: [String: Any] = ["v": 1, "type": "\(type)-result", "id": id, "ok": outcome.error == nil]
+        if let error = outcome.error { payload["error"] = error }
+        if let safe = sanitizeDetail(outcome.detail, repoRoot: outcome.detailRoot) { payload["detail"] = safe }
+        if let extra = outcome.extra {
+            for (key, value) in extra { payload[key] = value }
         }
+        return payload
     }
 
-    private static func status(root: String) -> MacGitOutcome {
-        let result = runGit(root, ["status", "--porcelain=v1", "-z", "--branch", "--untracked-files=all"])
-        if result.notFound { return MacGitOutcome(error: "GIT_NOT_FOUND", detail: nil, extra: nil) }
-        if result.timedOut { return MacGitOutcome(error: "TIMEOUT", detail: nil, extra: nil) }
-        if result.stdoutTruncated { return MacGitOutcome(error: "OUTPUT_TOO_LARGE", detail: nil, extra: nil) }
-        if result.exitCode != 0 { return MacGitOutcome(error: "GIT_FAILED", detail: combine(result), extra: nil) }
-        let parsed = parsePorcelain(result.stdout)
+    // 识别当前位置所在的仓库；不是仓库返回 NOT_A_REPO（inspect 用它给 isRepo=false）。
+    private static func probeRepository(_ startDir: String) -> (root: String?, bare: Bool, error: String?, detail: String?) {
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: startDir, isDirectory: &isDir), isDir.boolValue else {
+            return (nil, false, "WORKSPACE_GONE", nil)
+        }
+        let top = runGit(startDir, ["rev-parse", "--show-toplevel"])
+        if top.notFound { return (nil, false, "GIT_NOT_FOUND", nil) }
+        if top.timedOut { return (nil, false, "TIMEOUT", nil) }
+        if top.stdoutTruncated { return (nil, false, "OUTPUT_TOO_LARGE", nil) }
+        if top.exitCode == 0 {
+            let raw = top.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !raw.isEmpty {
+                let full = normalizePath(raw)
+                var dir: ObjCBool = false
+                if FileManager.default.fileExists(atPath: full, isDirectory: &dir), dir.boolValue {
+                    return (full, false, nil, nil)
+                }
+                return (nil, false, "NOT_A_REPO", nil)
+            }
+        }
+        let topDetail = top.exitCode != 0 ? combine(top) : nil
+        // 工作区本身可能是裸仓库（没有工作树，--show-toplevel 会失败）。
+        let bareProbe = runGit(startDir, ["rev-parse", "--is-bare-repository"])
+        if bareProbe.notFound { return (nil, false, "GIT_NOT_FOUND", nil) }
+        if bareProbe.timedOut { return (nil, false, "TIMEOUT", nil) }
+        if bareProbe.stdoutTruncated { return (nil, false, "OUTPUT_TOO_LARGE", nil) }
+        if bareProbe.exitCode == 0 && bareProbe.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == "true" {
+            let dirPath = normalizePath(startDir)
+            var dir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: dirPath, isDirectory: &dir), dir.boolValue {
+                return (dirPath, true, nil, nil)
+            }
+        }
+        return (nil, false, "NOT_A_REPO", topDetail)
+    }
+
+    private static func requireWorktreeRoot(_ workspaceRoot: String) -> (error: String?, detail: String?, root: String?) {
+        let probe = probeRepository(workspaceRoot)
+        if let probeError = probe.error { return (probeError, probe.detail, nil) }
+        if probe.bare { return ("BARE_REPO", nil, nil) }
+        guard let repoRoot = probe.root else { return ("NOT_A_REPO", nil, nil) }
+        if !pathsEqual(repoRoot, workspaceRoot) { return ("INSIDE_PARENT_REPO", nil, nil) }
+        return (nil, nil, workspaceRoot)
+    }
+
+    private static func readRemotes(_ repoRoot: String) -> (remotes: [String], error: String?, detail: String?) {
+        let result = runGit(repoRoot, ["remote"])
+        if result.notFound { return ([], "GIT_NOT_FOUND", nil) }
+        if result.timedOut { return ([], "TIMEOUT", nil) }
+        if result.stdoutTruncated { return ([], "OUTPUT_TOO_LARGE", nil) }
+        if result.exitCode != 0 { return ([], "GIT_FAILED", combine(result)) }
+        var remotes: [String] = []
+        for line in result.stdout.components(separatedBy: .newlines) {
+            let name = line.trimmingCharacters(in: .whitespaces)
+            if !name.isEmpty { remotes.append(name) }
+        }
+        return (remotes, nil, nil)
+    }
+
+    // 只读检查：一次返回安装情况、仓库信息、分支/同步、进行中的合并状态、文件分组与远程列表。
+    private static func inspect(workspaceRoot: String) -> MacGitOutcome {
         var extra: [String: Any] = [
-            "repoName": repoDisplayName(root),
-            "branchState": parsed.branchState,
-            "ahead": parsed.ahead,
-            "behind": parsed.behind,
-            "files": parsed.files,
+            "installed": false,
+            "isRepo": false,
+            "workspaceName": MacWorkspace.displayName(workspaceRoot),
         ]
+        let version = runGit(workspaceRoot, ["--version"])
+        if version.notFound { return MacGitOutcome(extra: extra, detailRoot: workspaceRoot) }
+        if version.timedOut { return MacGitOutcome(error: "TIMEOUT", detailRoot: workspaceRoot) }
+        extra["installed"] = true
+
+        let probe = probeRepository(workspaceRoot)
+        if let probeError = probe.error {
+            if probeError == "NOT_A_REPO" {
+                extra["isRepo"] = false
+                extra["insideParent"] = false
+                extra["bare"] = false
+                return MacGitOutcome(detail: probe.detail, extra: extra, detailRoot: workspaceRoot)
+            }
+            if probeError == "GIT_NOT_FOUND" {
+                extra["installed"] = false
+                return MacGitOutcome(extra: extra, detailRoot: workspaceRoot)
+            }
+            return MacGitOutcome(error: probeError, detail: probe.detail, extra: extra, detailRoot: workspaceRoot)
+        }
+        guard let repoRoot = probe.root else {
+            return MacGitOutcome(extra: extra, detailRoot: workspaceRoot)
+        }
+        let bare = probe.bare
+        let insideParent = !bare && !pathsEqual(repoRoot, workspaceRoot)
+        extra["isRepo"] = true
+        extra["bare"] = bare
+        extra["insideParent"] = insideParent
+        extra["repoName"] = repoDisplayName(repoRoot)
+        extra["branch"] = NSNull()
+        extra["branchState"] = "unknown"
+        extra["upstream"] = NSNull()
+        extra["upstreamGone"] = false
+        extra["ahead"] = 0
+        extra["behind"] = 0
+        extra["merging"] = false
+        extra["rebasing"] = false
+        extra["cherryPicking"] = false
+        extra["files"] = [[String: Any]]()
+        extra["conflicts"] = [[String: Any]]()
+        extra["staged"] = [[String: Any]]()
+        extra["modified"] = [[String: Any]]()
+        extra["untracked"] = [[String: Any]]()
+        extra["remotes"] = [String]()
+
+        let remoteInfo = readRemotes(repoRoot)
+        if let remoteError = remoteInfo.error {
+            return MacGitOutcome(error: remoteError, detail: remoteInfo.detail, extra: extra, detailRoot: repoRoot)
+        }
+        extra["remotes"] = remoteInfo.remotes
+        if bare { return MacGitOutcome(extra: extra, detailRoot: repoRoot) }
+
+        let statusResult = runGit(repoRoot, ["--no-optional-locks", "status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"])
+        if statusResult.notFound {
+            extra["installed"] = false
+            return MacGitOutcome(extra: extra, detailRoot: repoRoot)
+        }
+        if statusResult.timedOut { return MacGitOutcome(error: "TIMEOUT", extra: extra, detailRoot: repoRoot) }
+        if statusResult.stdoutTruncated { return MacGitOutcome(error: "OUTPUT_TOO_LARGE", extra: extra, detailRoot: repoRoot) }
+        if statusResult.exitCode != 0 {
+            return MacGitOutcome(error: "GIT_FAILED", detail: combine(statusResult), extra: extra, detailRoot: repoRoot)
+        }
+        let parsed = parsePorcelainV2(statusResult.stdout)
         if let branch = parsed.branch { extra["branch"] = branch } else { extra["branch"] = NSNull() }
+        extra["branchState"] = parsed.branchState
         if let upstream = parsed.upstream { extra["upstream"] = upstream } else { extra["upstream"] = NSNull() }
-        return MacGitOutcome(error: nil, detail: nil, extra: extra)
+        extra["upstreamGone"] = parsed.upstreamGone
+        extra["ahead"] = parsed.ahead
+        extra["behind"] = parsed.behind
+        extra["files"] = parsed.files
+        extra["conflicts"] = parsed.conflicts
+        extra["staged"] = parsed.staged
+        extra["modified"] = parsed.modified
+        extra["untracked"] = parsed.untracked
+
+        // 合并/变基/拣选状态看 git 自己的元数据文件（只读）。
+        let gitDirResult = runGit(repoRoot, ["rev-parse", "--git-dir"])
+        if gitDirResult.notFound {
+            extra["installed"] = false
+            return MacGitOutcome(extra: extra, detailRoot: repoRoot)
+        }
+        if gitDirResult.timedOut { return MacGitOutcome(error: "TIMEOUT", extra: extra, detailRoot: repoRoot) }
+        if gitDirResult.stdoutTruncated { return MacGitOutcome(error: "OUTPUT_TOO_LARGE", extra: extra, detailRoot: repoRoot) }
+        if gitDirResult.exitCode != 0 {
+            return MacGitOutcome(error: "GIT_FAILED", detail: combine(gitDirResult), extra: extra, detailRoot: repoRoot)
+        }
+        let gitDirRaw = gitDirResult.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !gitDirRaw.isEmpty {
+            let gitDir = gitDirRaw.hasPrefix("/")
+                ? normalizePath(gitDirRaw)
+                : normalizePath((repoRoot as NSString).appendingPathComponent(gitDirRaw))
+            let fm = FileManager.default
+            extra["merging"] = fm.fileExists(atPath: (gitDir as NSString).appendingPathComponent("MERGE_HEAD"))
+            extra["cherryPicking"] = fm.fileExists(atPath: (gitDir as NSString).appendingPathComponent("CHERRY_PICK_HEAD"))
+            var rebaseMergeDir: ObjCBool = false
+            var rebaseApplyDir: ObjCBool = false
+            let hasRebaseMerge = fm.fileExists(
+                atPath: (gitDir as NSString).appendingPathComponent("rebase-merge"), isDirectory: &rebaseMergeDir
+            ) && rebaseMergeDir.boolValue
+            let hasRebaseApply = fm.fileExists(
+                atPath: (gitDir as NSString).appendingPathComponent("rebase-apply"), isDirectory: &rebaseApplyDir
+            ) && rebaseApplyDir.boolValue
+            extra["rebasing"] = hasRebaseMerge || hasRebaseApply
+        }
+        return MacGitOutcome(extra: extra, detailRoot: repoRoot)
     }
 
-    private static func number(after word: String, in text: String) -> Int {
-        guard let range = text.range(of: word + " ") else { return 0 }
-        let digits = text[range.upperBound...].prefix(while: { $0.isNumber })
-        return Int(String(digits)) ?? 0
+    private static func normalizeXY(_ raw: String) -> String {
+        let chars = Array(raw)
+        guard chars.count >= 2 else { return "  " }
+        let x = chars[0] == "." ? Character(" ") : chars[0]
+        let y = chars[1] == "." ? Character(" ") : chars[1]
+        return String([x, y])
     }
 
-    private static func parsePorcelain(_ output: String) -> MacGitStatus {
+    // `git status --porcelain=v2 --branch -z`：-z 下路径不转义，字段以 NUL 分隔。
+    private static func parsePorcelainV2(_ output: String) -> MacGitStatus {
         var branch: String?
         var branchState = "unknown"
         var upstream: String?
+        var upstreamGone = false
+        var hasCounts = false
         var ahead = 0
         var behind = 0
         var files: [[String: Any]] = []
+        var conflicts: [[String: Any]] = []
+        var staged: [[String: Any]] = []
+        var modified: [[String: Any]] = []
+        var untracked: [[String: Any]] = []
+
+        func addFile(_ xy: String, _ path: String, _ original: String?, conflict: Bool, isUntracked: Bool) {
+            var file: [String: Any] = ["path": path, "status": xy]
+            if let original = original, !original.isEmpty { file["originalPath"] = original }
+            files.append(file)
+            if isUntracked { untracked.append(file); return }
+            if conflict { conflicts.append(file); return }
+            let chars = Array(xy)
+            if chars.count >= 2 {
+                if chars[0] != " " { staged.append(file) }
+                if chars[1] != " " { modified.append(file) }
+            }
+        }
+
         let fields = output.components(separatedBy: "\0")
         var index = 0
-        if let first = fields.first, first.hasPrefix("## ") {
-            let header = String(first.dropFirst(3))
-            if header.hasPrefix("No commits yet on ") {
-                branchState = "unborn"
-                branch = String(header.dropFirst("No commits yet on ".count))
-            } else if header.hasPrefix("Initial commit on ") {
-                branchState = "unborn"
-                branch = String(header.dropFirst("Initial commit on ".count))
-            } else if header.hasPrefix("HEAD (no branch)") {
-                branchState = "detached"
-            } else {
-                branchState = "branch"
-                var summary = header
-                var tracking = ""
-                if header.hasSuffix("]"), let range = header.range(of: " [", options: .backwards) {
-                    summary = String(header[..<range.lowerBound])
-                    tracking = String(header[range.upperBound...].dropLast())
-                }
-                if let range = summary.range(of: "...") {
-                    branch = String(summary[..<range.lowerBound])
-                    upstream = String(summary[range.upperBound...])
-                } else {
-                    branch = summary
-                }
-                ahead = number(after: "ahead", in: tracking)
-                behind = number(after: "behind", in: tracking)
-            }
-            index = 1
-        }
         while index < fields.count {
             let entry = fields[index]
             index += 1
             if entry.isEmpty { continue }
-            if entry.count < 4 { continue }
-            let xy = String(entry.prefix(2))
-            let third = entry[entry.index(entry.startIndex, offsetBy: 2)]
-            if third != " " { continue }
-            let path = String(entry.dropFirst(3))
-            var originalPath: String?
-            if xy.contains("R") || xy.contains("C") {
-                if index < fields.count { originalPath = fields[index] }
-                index += 1
+            if entry.hasPrefix("# ") {
+                let line = String(entry.dropFirst(2))
+                if line.hasPrefix("branch.oid ") {
+                    let oid = String(line.dropFirst("branch.oid ".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if oid == "(initial)" { branchState = "unborn" }
+                } else if line.hasPrefix("branch.head ") {
+                    let head = String(line.dropFirst("branch.head ".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if head == "(detached)" {
+                        branch = nil
+                        branchState = "detached"
+                    } else {
+                        branch = head
+                        if branchState != "unborn" { branchState = "branch" }
+                    }
+                } else if line.hasPrefix("branch.upstream ") {
+                    upstream = String(line.dropFirst("branch.upstream ".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                } else if line.hasPrefix("branch.ab ") {
+                    let rest = String(line.dropFirst("branch.ab ".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                    for part in rest.split(separator: " ") {
+                        if part.hasPrefix("+") { ahead = Int(String(part.dropFirst())) ?? ahead }
+                        else if part.hasPrefix("-") { behind = Int(String(part.dropFirst())) ?? behind }
+                    }
+                    hasCounts = true
+                }
+                continue
             }
-            var file: [String: Any] = ["path": path, "status": xy]
-            if let originalPath = originalPath, !originalPath.isEmpty {
-                file["originalPath"] = originalPath
+            if entry.hasPrefix("? ") {
+                addFile("??", String(entry.dropFirst(2)), nil, conflict: false, isUntracked: true)
+                continue
             }
-            files.append(file)
+            if entry.hasPrefix("1 ") || entry.hasPrefix("2 ") {
+                let isRename = entry.hasPrefix("2 ")
+                let limit = isRename ? 10 : 9
+                let parts = entry.split(separator: " ", maxSplits: limit - 1, omittingEmptySubsequences: false).map { String($0) }
+                if parts.count < limit { continue }
+                let xy = normalizeXY(parts[1])
+                let path = parts[limit - 1]
+                if path.isEmpty { continue }
+                var original: String?
+                if isRename {
+                    if index < fields.count { original = fields[index] }
+                    index += 1
+                }
+                addFile(xy, path, original, conflict: false, isUntracked: false)
+                continue
+            }
+            if entry.hasPrefix("u ") {
+                let parts = entry.split(separator: " ", maxSplits: 10, omittingEmptySubsequences: false).map { String($0) }
+                if parts.count < 11 { continue }
+                let xy = normalizeXY(parts[1])
+                let path = parts[10]
+                if path.isEmpty { continue }
+                addFile(xy, path, nil, conflict: true, isUntracked: false)
+                continue
+            }
+            // '!'（ignored）不请求；未知记录忽略。
         }
+        // 文档：branch.ab 只在有上游且上游引用存在时出现；只有 branch.upstream 没有 branch.ab = 上游已删除。
+        if let up = upstream, !up.isEmpty, !hasCounts { upstreamGone = true }
+        if branchState == "unknown", let current = branch, !current.isEmpty { branchState = "branch" }
         return MacGitStatus(
-            branch: branch, branchState: branchState, upstream: upstream,
-            ahead: ahead, behind: behind, files: files
+            branch: branch, branchState: branchState, upstream: upstream, upstreamGone: upstreamGone,
+            ahead: ahead, behind: behind, files: files, conflicts: conflicts, staged: staged,
+            modified: modified, untracked: untracked
         )
-    }
-
-    private static func commit(root: String, rawMessage: String?) -> MacGitOutcome {
-        guard let rawMessage = rawMessage else { return MacGitOutcome(error: "BAD_MESSAGE", detail: nil, extra: nil) }
-        let message = rawMessage
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        if message.isEmpty || message.count > maxMessageLength || message.contains("\0") {
-            return MacGitOutcome(error: "BAD_MESSAGE", detail: nil, extra: nil)
-        }
-        if let detail = ensureSidelightExcluded(repoRoot: root) {
-            return MacGitOutcome(error: "EXCLUDE_FAILED", detail: detail, extra: nil)
-        }
-
-        // 已跟踪的 `.sidelight` 不受 info/exclude 约束：在 `git add -A` 之前拒绝，避免把缓存带进提交。
-        let tracked = runGit(root, ["ls-files", "--", ".sidelight"])
-        if let error = startFailure(tracked) { return MacGitOutcome(error: error, detail: nil, extra: nil) }
-        if tracked.stdoutTruncated { return MacGitOutcome(error: "OUTPUT_TOO_LARGE", detail: nil, extra: nil) }
-        if tracked.exitCode != 0 { return MacGitOutcome(error: "GIT_FAILED", detail: combine(tracked), extra: nil) }
-        if !tracked.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return MacGitOutcome(error: "SIDELIGHT_TRACKED", detail: nil, extra: nil)
-        }
-
-        let add = runGit(root, ["add", "-A"])
-        if let error = startFailure(add) { return MacGitOutcome(error: error, detail: nil, extra: nil) }
-        if add.exitCode != 0 { return MacGitOutcome(error: "ADD_FAILED", detail: combine(add), extra: nil) }
-
-        let committed = runGit(root, ["commit", "-m", message])
-        if let error = startFailure(committed) { return MacGitOutcome(error: error, detail: nil, extra: nil) }
-        if committed.exitCode != 0 {
-            let output = combine(committed) ?? ""
-            let lower = output.lowercased()
-            if lower.contains("nothing to commit") || lower.contains("nothing added to commit")
-                || lower.contains("no changes added to commit") {
-                return MacGitOutcome(error: "NOTHING_TO_COMMIT", detail: nil, extra: nil)
-            }
-            return MacGitOutcome(error: "COMMIT_FAILED", detail: output, extra: nil)
-        }
-        return MacGitOutcome(error: nil, detail: nil, extra: nil)
     }
 
     private static func containsAny(_ text: String, _ needles: [String]) -> Bool {
         return needles.contains(where: { text.contains($0) })
+    }
+
+    private static func looksLikeIdentityFailure(_ lower: String) -> Bool {
+        return containsAny(lower, [
+            "please tell me who you are", "unable to auto-detect email address", "unable to auto-detect email",
+            "author identity unknown", "committer identity unknown", "empty ident name",
+            "no email was given and auto-detection is disabled",
+        ])
     }
 
     private static func classifyRemote(_ output: String, pull: Bool) -> String {
@@ -971,6 +1103,8 @@ private enum MacGit {
         if containsAny(lower, [
             "could not read username", "could not read password", "terminal prompts disabled",
             "authentication failed", "permission denied", "host key verification failed",
+            "invalid username or password", "invalid username or token",
+            "the requested url returned error: 401", "the requested url returned error: 403",
         ]) {
             return "AUTH_FAILED"
         }
@@ -1011,11 +1145,164 @@ private enum MacGit {
         return "PUSH_FAILED"
     }
 
-    private static func remote(root: String, arguments: [String], pull: Bool) -> MacGitOutcome {
-        let result = runGit(root, arguments)
-        if let error = startFailure(result) { return MacGitOutcome(error: error, detail: nil, extra: nil) }
-        if result.exitCode == 0 { return MacGitOutcome(error: nil, detail: nil, extra: nil) }
+    // 只对当前工作区根：`git init`（不传 -b，遵循 init.defaultBranch）；成功后写 info/exclude。
+    // 不自动提交、不加远程、不改 .gitignore；在上级仓库内拒绝初始化嵌套仓库。
+    private static func initRepo(workspaceRoot: String) -> MacGitOutcome {
+        let probe = probeRepository(workspaceRoot)
+        if let probeError = probe.error {
+            if probeError != "NOT_A_REPO" {
+                return MacGitOutcome(error: probeError, detail: probe.detail, detailRoot: workspaceRoot)
+            }
+        } else {
+            if probe.bare { return MacGitOutcome(error: "BARE_REPO", detailRoot: workspaceRoot) }
+            guard let repoRoot = probe.root else { return MacGitOutcome(error: "NOT_A_REPO", detailRoot: workspaceRoot) }
+            if !pathsEqual(repoRoot, workspaceRoot) {
+                return MacGitOutcome(error: "INSIDE_PARENT_REPO", detailRoot: workspaceRoot)
+            }
+            if let excludeDetail = ensureSidelightExcluded(repoRoot: workspaceRoot) {
+                return MacGitOutcome(error: "EXCLUDE_FAILED", detail: excludeDetail, detailRoot: workspaceRoot)
+            }
+            return MacGitOutcome(extra: ["initialized": false, "already": true, "repoName": repoDisplayName(repoRoot)], detailRoot: workspaceRoot)
+        }
+        let initResult = runGit(workspaceRoot, ["init"])
+        if initResult.notFound { return MacGitOutcome(error: "GIT_NOT_FOUND", detailRoot: workspaceRoot) }
+        if initResult.timedOut { return MacGitOutcome(error: "TIMEOUT", detailRoot: workspaceRoot) }
+        if initResult.stdoutTruncated || initResult.stderrTruncated {
+            return MacGitOutcome(error: "OUTPUT_TOO_LARGE", detailRoot: workspaceRoot)
+        }
+        if initResult.exitCode != 0 {
+            return MacGitOutcome(error: "INIT_FAILED", detail: combine(initResult), detailRoot: workspaceRoot)
+        }
+        if let excludeDetail = ensureSidelightExcluded(repoRoot: workspaceRoot) {
+            return MacGitOutcome(error: "EXCLUDE_FAILED", detail: excludeDetail, detailRoot: workspaceRoot)
+        }
+        return MacGitOutcome(
+            extra: ["initialized": true, "already": false, "repoName": MacWorkspace.displayName(workspaceRoot)],
+            detailRoot: workspaceRoot
+        )
+    }
+
+    private static func commit(root: String, rawMessage: String?) -> MacGitOutcome {
+        guard let rawMessage = rawMessage else { return MacGitOutcome(error: "BAD_MESSAGE", detailRoot: root) }
+        let message = rawMessage
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if message.isEmpty || message.count > maxMessageLength || message.contains("\0") {
+            return MacGitOutcome(error: "BAD_MESSAGE", detailRoot: root)
+        }
+        if let detail = ensureSidelightExcluded(repoRoot: root) {
+            return MacGitOutcome(error: "EXCLUDE_FAILED", detail: detail, detailRoot: root)
+        }
+
+        // 已跟踪的 `.sidelight` 不受 info/exclude 约束：在 `git add -A` 之前拒绝，避免把缓存带进提交。
+        let tracked = runGit(root, ["ls-files", "--", ".sidelight"])
+        if let error = startFailure(tracked) { return MacGitOutcome(error: error, detailRoot: root) }
+        if tracked.stdoutTruncated { return MacGitOutcome(error: "OUTPUT_TOO_LARGE", detailRoot: root) }
+        if tracked.exitCode != 0 { return MacGitOutcome(error: "GIT_FAILED", detail: combine(tracked), detailRoot: root) }
+        if !tracked.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return MacGitOutcome(error: "SIDELIGHT_TRACKED", detailRoot: root)
+        }
+
+        let add = runGit(root, ["add", "-A"])
+        if let error = startFailure(add) { return MacGitOutcome(error: error, detailRoot: root) }
+        if add.stdoutTruncated || add.stderrTruncated { return MacGitOutcome(error: "OUTPUT_TOO_LARGE", detailRoot: root) }
+        if add.exitCode != 0 { return MacGitOutcome(error: "ADD_FAILED", detail: combine(add), detailRoot: root) }
+
+        let committed = runGit(root, ["commit", "-m", message])
+        if let error = startFailure(committed) { return MacGitOutcome(error: error, detailRoot: root) }
+        if committed.exitCode != 0 {
+            let output = combine(committed) ?? ""
+            let lower = output.lowercased()
+            if lower.contains("nothing to commit") || lower.contains("nothing added to commit")
+                || lower.contains("no changes added to commit") {
+                return MacGitOutcome(error: "NOTHING_TO_COMMIT", detailRoot: root)
+            }
+            if looksLikeIdentityFailure(lower) {
+                return MacGitOutcome(error: "IDENTITY_MISSING", detail: output, detailRoot: root)
+            }
+            return MacGitOutcome(error: "COMMIT_FAILED", detail: output, detailRoot: root)
+        }
+        return MacGitOutcome(detailRoot: root)
+    }
+
+    private static func pull(root: String) -> MacGitOutcome {
+        let result = runGit(root, ["pull", "--ff-only"])
+        if let error = startFailure(result) { return MacGitOutcome(error: error, detailRoot: root) }
+        if result.exitCode == 0 { return MacGitOutcome(detailRoot: root) }
         let output = combine(result) ?? ""
-        return MacGitOutcome(error: classifyRemote(output, pull: pull), detail: output, extra: nil)
+        return MacGitOutcome(error: classifyRemote(output, pull: true), detail: output, detailRoot: root)
+    }
+
+    private static func readBranchStatus(_ root: String) -> (status: MacGitStatus?, error: String?, detail: String?) {
+        let result = runGit(root, ["--no-optional-locks", "status", "--porcelain=v2", "--branch", "-z"])
+        if let error = startFailure(result) { return (nil, error, nil) }
+        if result.stdoutTruncated { return (nil, "OUTPUT_TOO_LARGE", nil) }
+        if result.exitCode != 0 { return (nil, "GIT_FAILED", combine(result)) }
+        return (parsePorcelainV2(result.stdout), nil, nil)
+    }
+
+    // 普通 push（已有上游且上游引用存在）或首次发布：无有效上游时只在 origin / 唯一远程上
+    // 执行 `git push -u <remote> <branch>`；多个远程且没有 origin 时不猜。绝不 force。
+    private static func push(root: String) -> MacGitOutcome {
+        let branchInfo = readBranchStatus(root)
+        if let error = branchInfo.error { return MacGitOutcome(error: error, detail: branchInfo.detail, detailRoot: root) }
+        guard let snapshot = branchInfo.status else { return MacGitOutcome(error: "GIT_FAILED", detailRoot: root) }
+        if snapshot.branchState == "detached" || snapshot.branch == nil || (snapshot.branch ?? "").isEmpty {
+            return MacGitOutcome(error: "DETACHED_HEAD", detailRoot: root)
+        }
+        if snapshot.branchState == "unborn" { return MacGitOutcome(error: "UNBORN_BRANCH", detailRoot: root) }
+        guard let branch = snapshot.branch else { return MacGitOutcome(error: "DETACHED_HEAD", detailRoot: root) }
+        let hasUpstream = snapshot.upstream != nil && !snapshot.upstreamGone
+        var arguments: [String]
+        if hasUpstream {
+            arguments = ["push"]
+        } else {
+            let remoteInfo = readRemotes(root)
+            if let error = remoteInfo.error { return MacGitOutcome(error: error, detail: remoteInfo.detail, detailRoot: root) }
+            let remotes = remoteInfo.remotes
+            var remote: String?
+            if remotes.contains("origin") {
+                remote = "origin"
+            } else if remotes.isEmpty {
+                return MacGitOutcome(error: "NO_REMOTE", detailRoot: root)
+            } else if remotes.count > 1 {
+                return MacGitOutcome(error: "MULTIPLE_REMOTES", detailRoot: root)
+            } else {
+                remote = remotes[0]
+            }
+            guard let remote = remote, !remote.isEmpty, !remote.hasPrefix("-"), !branch.hasPrefix("-") else {
+                return MacGitOutcome(error: "BAD_REQUEST", detailRoot: root)
+            }
+            arguments = ["push", "-u", remote, branch]
+        }
+        let result = runGit(root, arguments)
+        if let error = startFailure(result) { return MacGitOutcome(error: error, detailRoot: root) }
+        if result.exitCode == 0 { return MacGitOutcome(detailRoot: root) }
+        let output = combine(result) ?? ""
+        return MacGitOutcome(error: classifyRemote(output, pull: false), detail: output, detailRoot: root)
+    }
+
+    static func perform(type: String, workspaceRoot: String, message: String?) -> MacGitOutcome {
+        switch type {
+        case "git-inspect":
+            return inspect(workspaceRoot: workspaceRoot)
+        case "git-init":
+            return initRepo(workspaceRoot: workspaceRoot)
+        case "git-commit":
+            let checked = requireWorktreeRoot(workspaceRoot)
+            if let error = checked.error { return MacGitOutcome(error: error, detail: checked.detail, detailRoot: workspaceRoot) }
+            return commit(root: workspaceRoot, rawMessage: message)
+        case "git-pull":
+            let checked = requireWorktreeRoot(workspaceRoot)
+            if let error = checked.error { return MacGitOutcome(error: error, detail: checked.detail, detailRoot: workspaceRoot) }
+            return pull(root: workspaceRoot)
+        case "git-push":
+            let checked = requireWorktreeRoot(workspaceRoot)
+            if let error = checked.error { return MacGitOutcome(error: error, detail: checked.detail, detailRoot: workspaceRoot) }
+            return push(root: workspaceRoot)
+        default:
+            return MacGitOutcome(error: "BAD_REQUEST", detailRoot: workspaceRoot)
+        }
     }
 }

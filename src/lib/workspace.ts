@@ -1,3 +1,6 @@
+import { getHostTransport } from './hostBridge.ts'
+import { hostDirectoryHandle, hostTokenOf, openHostWorkspace } from './hostWorkspace.ts'
+
 export type WorkspaceFileNode = {
   kind: 'file'
   name: string
@@ -22,6 +25,11 @@ export type Workspace = {
   root: WorkspaceNode | null
   /** 用户选中的文件夹句柄，示例工作区没有 */
   rootHandle: FileSystemDirectoryHandle | null
+  /**
+   * 桌面宿主工作区的 capability token（页面只拿 token，不拿宿主绝对路径）。
+   * 浏览器 FSA 工作区没有 token，为 null/undefined；后续 Git 功能只认这个字段。
+   */
+  hostToken?: string | null
 }
 
 // TS 的 DOM 类型里没有这两个选择器函数，这里补本地声明，再用 typeof 收窄
@@ -112,14 +120,24 @@ async function readDirectory(handle: FileSystemDirectoryHandle, parentPath: stri
 /** 把一个目录句柄读成工作区：拖入文件夹与「打开文件夹」走同一条 */
 export async function workspaceFromHandle(handle: FileSystemDirectoryHandle): Promise<Workspace> {
   const root = await readDirectory(handle, '')
-  return { name: handle.name, root, rootHandle: handle }
+  // 宿主适配器带 hostToken；FSA 句柄没有，hostToken 为 null
+  return { name: handle.name, root, rootHandle: handle, hostToken: hostTokenOf(handle) }
 }
 
 /**
  * 让用户挑一个文件夹，递归读出其中的 Markdown 文件。
+ * 桌面宿主（WebView2 / WKWebView）走宿主原生选择器 + 宿主工作区 API，页面只拿 token；
+ * 浏览器没有宿主时保留 File System Access API 回退。
  * 用户取消时返回 null；浏览器不支持 File System Access API 时抛错。
  */
 export async function pickWorkspace(): Promise<Workspace | null> {
+  const transport = getHostTransport()
+  if (transport) {
+    const opened = await openHostWorkspace(transport)
+    if (!opened) return null
+    return workspaceFromHandle(hostDirectoryHandle(opened, transport))
+  }
+
   const picker = pickerWindow().showDirectoryPicker
   if (typeof picker !== 'function') {
     throw new Error('当前浏览器不能读取文件夹，请改用 Chrome 或 Edge。')

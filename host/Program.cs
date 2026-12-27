@@ -55,15 +55,23 @@ static class Program
     static readonly Dictionary<string, string> saveResults = new Dictionary<string, string>();
     static readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = 64 * 1024 * 1024 };
 
-    // issue #5：Git 由系统安装的 git 子进程完成。页面只能调用下方的固定动作，
+    // issue #5：Git 由系统安装的 git 子进程完成。页面只能调用下方的固定动作并带上工作区 token，
     // 仓库根路径与命令参数都留在宿主，不接收页面传来的路径、远程地址或任意参数。
     // Sidelight 不打包、不下载、不安装 Git，也不保存凭据。
     const int GitTimeoutMs = 30000;
     const int MaxGitOutputBytes = 512 * 1024;
     const int MaxGitDetailChars = 2400;
     const int MaxGitMessageLength = 4096;
-    static string gitRepoRoot;
     static int gitBusy;
+
+    // 宿主工作区：页面只拿随机 token，根路径留在宿主。workspaces.json 只记最近 8 个 token → root。
+    const int MaxWorkspaceFileBytes = 24 * 1024 * 1024;
+    const int MaxWorkspaceListEntries = 5000;
+    const int MaxWorkspacePathLength = 1024;
+    const int MaxWorkspaceRemembered = 8;
+    static readonly Dictionary<string, string> workspaceRoots = new Dictionary<string, string>(StringComparer.Ordinal);
+    static readonly List<string> workspaceOrder = new List<string>();
+    static string workspacesPath;
 
     // 关窗三选一：await 页面 dirty 后问一次；closePending 防重入，5 s 无答案只保留窗口。
     static Form mainForm;
@@ -100,6 +108,11 @@ static class Program
         if (args.Length >= 4 && args[0] == "--git-selftest")
         {
             RunGitSelfTest(args);
+            return;
+        }
+        if (args.Length >= 3 && args[0] == "--workspace-selftest")
+        {
+            RunWorkspaceSelfTest(args);
             return;
         }
         if (args.Length == 1 && args[0] == "--version")
@@ -796,9 +809,17 @@ static class Program
                 HandleOpenExternal(senderCore, msg);
                 return;
             }
-            if (type == "git-open-repo" || type == "git-status" || type == "git-commit" || type == "git-pull" || type == "git-push")
+            if (type == "git-inspect" || type == "git-init" || type == "git-commit" || type == "git-pull" || type == "git-push")
             {
                 HandleGitMessage(senderCore, type, msg);
+                return;
+            }
+            if (type == "workspace-open" || type == "workspace-restore" || type == "workspace-list" ||
+                type == "workspace-read" || type == "workspace-write" || type == "workspace-create" ||
+                type == "workspace-delete" || type == "workspace-rename" || type == "workspace-stat" ||
+                type == "workspace-same")
+            {
+                HandleWorkspaceMessage(senderCore, type, msg);
                 return;
             }
             if (type != "save") return;
@@ -883,12 +904,921 @@ static class Program
         page.PostWebMessageAsJson(json.Serialize(msg));
     }
 
-    // ---------- 本地 Git（issue #5）----------
+    // ---------- 宿主工作区（原生文件夹 + token 文件操作）----------
     // 安全边界：
-    // 1. 仓库来自系统文件夹选择器；页面之后只能发固定 type，不传仓库路径、远程地址或参数。
-    // 2. 只用 ProcessStartInfo 启动本机 Git，UseShellExecute=false，参数整组构造后逐项加引号，不经过 shell。
-    // 3. 只提供 status / add -A + commit -m / pull --ff-only / push；不 force、不 reset、不自动合并。
-    // 4. Sidelight 不打包、不下载、不安装 Git；不读写 token/密码，GIT_TERMINAL_PROMPT=0，认证交给系统 Git 凭据管理器。
+    // 1. 根路径来自系统文件夹选择器，只存在宿主内存与 stateDir/workspaces.json；页面只拿随机 token，不拿绝对路径。
+    // 2. 页面只能发固定 type；路径一律是工作区相对路径（/ 分隔），宿主逐段校验并 canonicalize 到根内。
+    // 3. 拒绝 ..、绝对路径、反斜杠、盘符/ADS 冒号、控制字符、尾部点/空格、Windows 保留设备名、越界与 reparse point（符号链接/目录联接）。
+    // 4. 输出/输入限制：单文件读写 24 MiB、单目录 5000 项、相对路径 1024 字符；写文件走同目录临时文件 + 原子替换。
+    // 5. 不提供任意命令执行；删除/改名只接受 token + 相对路径。
+
+    static bool IsValidWorkspaceToken(string token)
+    {
+        if (string.IsNullOrEmpty(token) || token.Length != 64) return false;
+        foreach (char ch in token)
+        {
+            bool hex = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
+            if (!hex) return false;
+        }
+        return true;
+    }
+
+    static string NewWorkspaceToken()
+    {
+        byte[] bytes = new byte[32];
+        using (RandomNumberGenerator rng = RandomNumberGenerator.Create()) rng.GetBytes(bytes);
+        StringBuilder sb = new StringBuilder(64);
+        foreach (byte b in bytes) sb.Append(b.ToString("x2"));
+        return sb.ToString();
+    }
+
+    static long UnixMs(DateTime utc)
+    {
+        DateTime epoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        return (long)(utc.ToUniversalTime() - epoch).TotalMilliseconds;
+    }
+
+    static string WorkspaceDisplayName(string root)
+    {
+        try
+        {
+            string trimmed = root.TrimEnd('\\', '/');
+            string name = Path.GetFileName(trimmed);
+            if (!string.IsNullOrEmpty(name)) return name;
+        }
+        catch (Exception) { }
+        return "本地磁盘";
+    }
+
+    static string NormalizeWorkspaceRoot(string selected)
+    {
+        string resolved = Resolve(selected);
+        string full = Path.GetFullPath(resolved);
+        string pathRoot = Path.GetPathRoot(full);
+        if (!string.Equals(full, pathRoot, StringComparison.OrdinalIgnoreCase))
+        {
+            full = full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        }
+        return full;
+    }
+
+    static void LoadWorkspaces()
+    {
+        workspaceRoots.Clear();
+        workspaceOrder.Clear();
+        if (workspacesPath == null || !File.Exists(workspacesPath)) return;
+        try
+        {
+            Dictionary<string, object> doc = json.Deserialize<Dictionary<string, object>>(File.ReadAllText(workspacesPath, Encoding.UTF8));
+            object itemsObj;
+            if (doc == null || !doc.TryGetValue("items", out itemsObj)) return;
+            object[] items = itemsObj as object[];
+            if (items == null) return;
+            foreach (object raw in items)
+            {
+                Dictionary<string, object> row = raw as Dictionary<string, object>;
+                if (row == null) continue;
+                string token = row.ContainsKey("token") ? Convert.ToString(row["token"]) : null;
+                string path = row.ContainsKey("path") ? Convert.ToString(row["path"]) : null;
+                if (!IsValidWorkspaceToken(token) || string.IsNullOrEmpty(path) || workspaceRoots.ContainsKey(token)) continue;
+                if (workspaceOrder.Count >= MaxWorkspaceRemembered) break;
+                workspaceRoots[token] = path;
+                workspaceOrder.Add(token);
+            }
+        }
+        catch (Exception ex) { Log("workspace state load failed " + ex.GetType().Name); }
+    }
+
+    static void SaveWorkspaces()
+    {
+        if (workspacesPath == null) return;
+        try
+        {
+            List<object> items = new List<object>();
+            foreach (string token in workspaceOrder)
+            {
+                string path;
+                if (!workspaceRoots.TryGetValue(token, out path)) continue;
+                Dictionary<string, object> row = new Dictionary<string, object>();
+                row["token"] = token;
+                row["path"] = path;
+                items.Add(row);
+            }
+            Dictionary<string, object> doc = new Dictionary<string, object>();
+            doc["v"] = 1;
+            doc["items"] = items;
+            File.WriteAllText(workspacesPath, json.Serialize(doc), new UTF8Encoding(false));
+        }
+        catch (Exception ex) { Log("workspace state save failed " + ex.GetType().Name); }
+    }
+
+    // 供 --workspace-selftest 直接调：用固定 token 指向调用方给的临时目录（不经过选择器）。
+    static void RegisterWorkspaceForTest(string token, string root)
+    {
+        workspaceRoots[token] = NormalizeWorkspaceRoot(root);
+    }
+
+    static bool IsReservedDeviceName(string part)
+    {
+        int dot = part.IndexOf('.');
+        string stem = (dot >= 0 ? part.Substring(0, dot) : part).TrimEnd(' ');
+        string upper = stem.ToUpperInvariant();
+        if (upper == "CON" || upper == "PRN" || upper == "AUX" || upper == "NUL") return true;
+        if (upper.Length == 4 && (upper.StartsWith("COM") || upper.StartsWith("LPT")) && upper[3] >= '1' && upper[3] <= '9') return true;
+        return false;
+    }
+
+    // 返回 null 表示合法；否则是错误码。语法先挡一道，canonicalize 与 reparse 检查在 ResolveWorkspacePath。
+    static string ValidateWorkspaceRelativePath(string rel, bool allowRoot)
+    {
+        if (rel == null) return "BAD_REQUEST";
+        if (rel.Length == 0) return allowRoot ? null : "INVALID_PATH";
+        if (rel.Length > MaxWorkspacePathLength) return "INVALID_PATH";
+        if (rel[0] == '/' || rel[rel.Length - 1] == '/') return "INVALID_PATH";
+        string[] parts = rel.Split('/');
+        foreach (string part in parts)
+        {
+            if (part.Length == 0 || part.Length > 255) return "INVALID_PATH";
+            if (part == "." || part == "..") return "INVALID_PATH";
+            if (part.EndsWith(".") || part.EndsWith(" ")) return "INVALID_PATH";
+            if (IsReservedDeviceName(part)) return "INVALID_PATH";
+            foreach (char ch in part)
+            {
+                if (ch < 0x20 || ch == 0x7f) return "INVALID_PATH";
+                if (ch == '\\' || ch == ':' || ch == '<' || ch == '>' || ch == '"' || ch == '|' || ch == '?' || ch == '*') return "INVALID_PATH";
+            }
+        }
+        return null;
+    }
+
+    // canonicalize 到 root 内并逐段拒绝已存在的 reparse point（符号链接/目录联接）；不跟随链接。
+    static string ResolveWorkspacePath(string root, object rawPath, out string full, bool allowRoot)
+    {
+        full = null;
+        string rel = rawPath as string;
+        if (rel == null) return "BAD_REQUEST";
+        string bad = ValidateWorkspaceRelativePath(rel, allowRoot);
+        if (bad != null) return bad;
+        string rootFull;
+        try { rootFull = Path.GetFullPath(root); }
+        catch (Exception) { return "INVALID_PATH"; }
+        string rootWithSep = rootFull.EndsWith(Path.DirectorySeparatorChar.ToString()) ? rootFull : rootFull + Path.DirectorySeparatorChar;
+        if (rel.Length == 0)
+        {
+            full = rootFull;
+            return null;
+        }
+        string combined;
+        try { combined = Path.GetFullPath(Path.Combine(rootWithSep, rel.Replace('/', Path.DirectorySeparatorChar))); }
+        catch (Exception) { return "INVALID_PATH"; }
+        if (!combined.StartsWith(rootWithSep, StringComparison.OrdinalIgnoreCase)) return "INVALID_PATH";
+        string walk = rootFull;
+        foreach (string part in rel.Split('/'))
+        {
+            walk = Path.Combine(walk, part);
+            FileAttributes attrs;
+            try { attrs = File.GetAttributes(walk); }
+            catch (FileNotFoundException) { break; }
+            catch (DirectoryNotFoundException) { break; }
+            catch (UnauthorizedAccessException) { return "NOT_ALLOWED"; }
+            catch (IOException) { break; }
+            catch (Exception) { return "INVALID_PATH"; }
+            if ((attrs & FileAttributes.ReparsePoint) != 0) return "SYMLINK";
+        }
+        full = combined;
+        return null;
+    }
+
+    static string MapWorkspaceIoError(Exception ex)
+    {
+        if (ex is UnauthorizedAccessException) return "NOT_ALLOWED";
+        if (ex is FileNotFoundException || ex is DirectoryNotFoundException) return "NOT_FOUND";
+        if (ex is PathTooLongException) return "INVALID_PATH";
+        int hr = ex.HResult & 0xFFFF;
+        if (hr == 0x70 || hr == 0x27) return "DISK_FULL";
+        if (hr == 0x20 || hr == 0x21) return "FILE_LOCKED";
+        if (hr == 0x5) return "NOT_ALLOWED";
+        if (hr == 0x52 || hr == 0xb7) return "EXISTS";
+        return "IO";
+    }
+
+    static Dictionary<string, object> WorkspaceReply(string id, string type, string error)
+    {
+        Dictionary<string, object> reply = new Dictionary<string, object>();
+        reply["v"] = 1;
+        reply["type"] = type + "-result";
+        reply["id"] = id;
+        reply["ok"] = error == null;
+        if (error != null) reply["error"] = error;
+        return reply;
+    }
+
+    static void PostWorkspaceReply(CoreWebView2 page, Dictionary<string, object> reply)
+    {
+        if (page == null || reply == null) return;
+        try { page.PostWebMessageAsJson(json.Serialize(reply)); }
+        catch (Exception ex) { Log("workspace reply failed " + ex.GetType().Name); }
+    }
+
+    static string WorkspaceMessageId(Dictionary<string, object> msg)
+    {
+        string rawId = msg != null && msg.ContainsKey("id") ? Convert.ToString(msg["id"]) : null;
+        if (string.IsNullOrEmpty(rawId) || rawId.Length > 128) return Guid.NewGuid().ToString("N");
+        return rawId;
+    }
+
+    static string PickWorkspaceFolder()
+    {
+        using (FolderBrowserDialog dialog = new FolderBrowserDialog())
+        {
+            dialog.Description = "选择工作区文件夹";
+            dialog.ShowNewFolderButton = true;
+            DialogResult answer = mainForm != null && mainForm.IsHandleCreated ? dialog.ShowDialog(mainForm) : dialog.ShowDialog();
+            return answer == DialogResult.OK ? dialog.SelectedPath : null;
+        }
+    }
+
+    static void RememberWorkspace(string token, string root)
+    {
+        workspaceRoots[token] = root;
+        workspaceOrder.Remove(token);
+        workspaceOrder.Insert(0, token);
+        while (workspaceOrder.Count > MaxWorkspaceRemembered)
+        {
+            string drop = workspaceOrder[workspaceOrder.Count - 1];
+            workspaceOrder.RemoveAt(workspaceOrder.Count - 1);
+            workspaceRoots.Remove(drop);
+        }
+        SaveWorkspaces();
+    }
+
+    static void HandleWorkspaceMessage(CoreWebView2 page, string type, Dictionary<string, object> msg)
+    {
+        string id = WorkspaceMessageId(msg);
+        Dictionary<string, object> reply;
+        try
+        {
+            if (type == "workspace-open")
+            {
+                string selected = PickWorkspaceFolder();
+                if (string.IsNullOrEmpty(selected))
+                {
+                    reply = WorkspaceReply(id, type, "CANCELLED");
+                }
+                else
+                {
+                    string root = NormalizeWorkspaceRoot(selected);
+                    if (!Directory.Exists(root))
+                    {
+                        reply = WorkspaceReply(id, type, "NOT_FOUND");
+                    }
+                    else
+                    {
+                        string token = NewWorkspaceToken();
+                        RememberWorkspace(token, root);
+                        reply = WorkspaceReply(id, type, null);
+                        reply["token"] = token;
+                        reply["name"] = WorkspaceDisplayName(root);
+                        Log("workspace opened");
+                    }
+                }
+            }
+            else
+            {
+                string token = msg.ContainsKey("token") ? msg["token"] as string : null;
+                if (!IsValidWorkspaceToken(token))
+                {
+                    reply = WorkspaceReply(id, type, "BAD_TOKEN");
+                }
+                else
+                {
+                    string root;
+                    if (!workspaceRoots.TryGetValue(token, out root))
+                    {
+                        reply = WorkspaceReply(id, type, "BAD_TOKEN");
+                    }
+                    else
+                    {
+                        reply = ExecuteWorkspaceOperation(type, id, token, root, msg);
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Log("workspace op failed type=" + type + " " + ex.GetType().Name);
+            reply = WorkspaceReply(id, type, "IO");
+        }
+        PostWorkspaceReply(page, reply);
+    }
+
+    static Dictionary<string, object> ExecuteWorkspaceOperation(string type, string id, string token, string root, Dictionary<string, object> msg)
+    {
+        if (type == "workspace-restore")
+        {
+            if (!Directory.Exists(root)) return WorkspaceReply(id, type, "WORKSPACE_GONE");
+            Dictionary<string, object> restored = WorkspaceReply(id, type, null);
+            restored["token"] = token;
+            restored["name"] = WorkspaceDisplayName(root);
+            return restored;
+        }
+        if (type == "workspace-list") return WorkspaceList(id, type, root, msg);
+        if (type == "workspace-read") return WorkspaceRead(id, type, root, msg);
+        if (type == "workspace-write") return WorkspaceWrite(id, type, root, msg);
+        if (type == "workspace-create") return WorkspaceCreate(id, type, root, msg);
+        if (type == "workspace-delete") return WorkspaceDelete(id, type, root, msg);
+        if (type == "workspace-rename") return WorkspaceRename(id, type, root, msg);
+        if (type == "workspace-stat") return WorkspaceStat(id, type, root, msg);
+        if (type == "workspace-same") return WorkspaceSame(id, type, root, msg);
+        return WorkspaceReply(id, type, "BAD_REQUEST");
+    }
+
+    static bool WorkspaceHasString(Dictionary<string, object> msg, string key)
+    {
+        return msg != null && msg.ContainsKey(key) && msg[key] is string;
+    }
+
+    static Dictionary<string, object> WorkspaceList(string id, string type, string root, Dictionary<string, object> msg)
+    {
+        if (!WorkspaceHasString(msg, "path")) return WorkspaceReply(id, type, "BAD_REQUEST");
+        string full;
+        string err = ResolveWorkspacePath(root, msg["path"], out full, true);
+        if (err != null) return WorkspaceReply(id, type, err);
+        if (!Directory.Exists(full))
+        {
+            if (File.Exists(full)) return WorkspaceReply(id, type, "NOT_A_DIRECTORY");
+            return WorkspaceReply(id, type, "NOT_FOUND");
+        }
+        List<Dictionary<string, object>> entries = new List<Dictionary<string, object>>();
+        try
+        {
+            string[] names = Directory.GetFileSystemEntries(full);
+            if (names.Length > MaxWorkspaceListEntries) return WorkspaceReply(id, type, "TOO_MANY_ENTRIES");
+            foreach (string entryPath in names)
+            {
+                FileAttributes attrs;
+                try { attrs = File.GetAttributes(entryPath); }
+                catch (Exception) { continue; }
+                if ((attrs & FileAttributes.ReparsePoint) != 0) continue;
+                string entryName;
+                try { entryName = Path.GetFileName(entryPath); }
+                catch (Exception) { continue; }
+                if (string.IsNullOrEmpty(entryName)) continue;
+                Dictionary<string, object> row = new Dictionary<string, object>();
+                row["name"] = entryName;
+                row["kind"] = (attrs & FileAttributes.Directory) != 0 ? "directory" : "file";
+                entries.Add(row);
+            }
+        }
+        catch (Exception ex) { return WorkspaceReply(id, type, MapWorkspaceIoError(ex)); }
+        entries.Sort(delegate(Dictionary<string, object> a, Dictionary<string, object> b)
+        {
+            return string.CompareOrdinal((string)a["name"], (string)b["name"]);
+        });
+        Dictionary<string, object> reply = WorkspaceReply(id, type, null);
+        reply["entries"] = entries;
+        return reply;
+    }
+
+    static Dictionary<string, object> WorkspaceRead(string id, string type, string root, Dictionary<string, object> msg)
+    {
+        if (!WorkspaceHasString(msg, "path") || !WorkspaceHasString(msg, "encoding")) return WorkspaceReply(id, type, "BAD_REQUEST");
+        string encoding = (string)msg["encoding"];
+        if (encoding != "text" && encoding != "base64") return WorkspaceReply(id, type, "BAD_REQUEST");
+        string full;
+        string err = ResolveWorkspacePath(root, msg["path"], out full, false);
+        if (err != null) return WorkspaceReply(id, type, err);
+        if (Directory.Exists(full)) return WorkspaceReply(id, type, "NOT_A_FILE");
+        if (!File.Exists(full)) return WorkspaceReply(id, type, "NOT_FOUND");
+        try
+        {
+            FileInfo info = new FileInfo(full);
+            if (info.Length > MaxWorkspaceFileBytes) return WorkspaceReply(id, type, "TOO_LARGE");
+        }
+        catch (Exception ex) { return WorkspaceReply(id, type, MapWorkspaceIoError(ex)); }
+        byte[] bytes;
+        try
+        {
+            using (FileStream fs = new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (MemoryStream ms = new MemoryStream())
+            {
+                byte[] buffer = new byte[81920];
+                int read;
+                while ((read = fs.Read(buffer, 0, buffer.Length)) > 0)
+                {
+                    if (ms.Length + read > MaxWorkspaceFileBytes) return WorkspaceReply(id, type, "TOO_LARGE");
+                    ms.Write(buffer, 0, read);
+                }
+                bytes = ms.ToArray();
+            }
+        }
+        catch (Exception ex) { return WorkspaceReply(id, type, MapWorkspaceIoError(ex)); }
+        string data;
+        if (encoding == "text")
+        {
+            data = Encoding.UTF8.GetString(bytes);
+            if (data.Length > 0 && data[0] == '\uFEFF') data = data.Substring(1);
+        }
+        else
+        {
+            data = Convert.ToBase64String(bytes);
+        }
+        Dictionary<string, object> reply = WorkspaceReply(id, type, null);
+        reply["encoding"] = encoding;
+        reply["data"] = data;
+        reply["size"] = bytes.Length;
+        try { reply["mtime"] = UnixMs(File.GetLastWriteTimeUtc(full)); } catch (Exception) { reply["mtime"] = UnixMs(DateTime.UtcNow); }
+        return reply;
+    }
+
+    static Dictionary<string, object> WorkspaceWrite(string id, string type, string root, Dictionary<string, object> msg)
+    {
+        if (!WorkspaceHasString(msg, "path") || !WorkspaceHasString(msg, "encoding") || !WorkspaceHasString(msg, "data")) return WorkspaceReply(id, type, "BAD_REQUEST");
+        string encoding = (string)msg["encoding"];
+        string data = (string)msg["data"];
+        if (encoding != "text" && encoding != "base64") return WorkspaceReply(id, type, "BAD_REQUEST");
+        string full;
+        string err = ResolveWorkspacePath(root, msg["path"], out full, false);
+        if (err != null) return WorkspaceReply(id, type, err);
+        byte[] payload;
+        if (encoding == "text")
+        {
+            if (Encoding.UTF8.GetByteCount(data) > MaxWorkspaceFileBytes) return WorkspaceReply(id, type, "TOO_LARGE");
+            payload = new UTF8Encoding(false).GetBytes(data);
+        }
+        else
+        {
+            if (data.Length > (MaxWorkspaceFileBytes / 3 + 1) * 4 + 4) return WorkspaceReply(id, type, "TOO_LARGE");
+            try { payload = Convert.FromBase64String(data); }
+            catch (FormatException) { return WorkspaceReply(id, type, "BAD_REQUEST"); }
+            if (payload.Length > MaxWorkspaceFileBytes) return WorkspaceReply(id, type, "TOO_LARGE");
+        }
+        if (Directory.Exists(full)) return WorkspaceReply(id, type, "NOT_A_FILE");
+        string parent = Path.GetDirectoryName(full);
+        if (string.IsNullOrEmpty(parent) || !Directory.Exists(parent)) return WorkspaceReply(id, type, "NOT_FOUND");
+        if (File.Exists(full))
+        {
+            try
+            {
+                if ((File.GetAttributes(full) & FileAttributes.ReadOnly) != 0) return WorkspaceReply(id, type, "NOT_ALLOWED");
+            }
+            catch (Exception ex) { return WorkspaceReply(id, type, MapWorkspaceIoError(ex)); }
+        }
+        try { WorkspaceAtomicWrite(full, payload); }
+        catch (Exception ex)
+        {
+            Log("workspace write failed " + ex.GetType().Name);
+            return WorkspaceReply(id, type, MapWorkspaceIoError(ex));
+        }
+        Dictionary<string, object> reply = WorkspaceReply(id, type, null);
+        reply["size"] = payload.Length;
+        try { reply["mtime"] = UnixMs(File.GetLastWriteTimeUtc(full)); } catch (Exception) { reply["mtime"] = UnixMs(DateTime.UtcNow); }
+        return reply;
+    }
+
+    // 同目录临时文件 + 写入落盘 + File.Replace（目标存在）或 File.Move（新建）；失败清临时文件，原文件不动。
+    static void WorkspaceAtomicWrite(string target, byte[] payload)
+    {
+        string dir = Path.GetDirectoryName(target);
+        string temp = Path.Combine(dir, ".sidelight-tmp-" + Guid.NewGuid().ToString("N"));
+        bool moved = false;
+        try
+        {
+            using (FileStream fs = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                fs.Write(payload, 0, payload.Length);
+                fs.Flush(true);
+            }
+            if (File.Exists(target))
+            {
+                try
+                {
+                    File.Replace(temp, target, null);
+                    moved = true;
+                }
+                catch (Exception ex)
+                {
+                    Log("workspace replace failed " + ex.GetType().Name + ", trying MoveFileEx");
+                    if (!MoveFileEx(temp, target, 0x1 | 0x8))
+                    {
+                        int code = Marshal.GetLastWin32Error();
+                        throw new IOException("MoveFileEx failed " + code);
+                    }
+                    moved = true;
+                }
+            }
+            else
+            {
+                try
+                {
+                    File.Move(temp, target);
+                    moved = true;
+                }
+                catch (IOException)
+                {
+                    if (!File.Exists(target)) throw;
+                    File.Replace(temp, target, null);
+                    moved = true;
+                }
+            }
+        }
+        finally
+        {
+            if (!moved && File.Exists(temp))
+            {
+                try { File.Delete(temp); } catch (Exception) { }
+            }
+        }
+    }
+
+    static Dictionary<string, object> WorkspaceCreate(string id, string type, string root, Dictionary<string, object> msg)
+    {
+        if (!WorkspaceHasString(msg, "path") || !WorkspaceHasString(msg, "kind")) return WorkspaceReply(id, type, "BAD_REQUEST");
+        string kind = (string)msg["kind"];
+        if (kind != "file" && kind != "directory") return WorkspaceReply(id, type, "BAD_REQUEST");
+        string full;
+        string err = ResolveWorkspacePath(root, msg["path"], out full, false);
+        if (err != null) return WorkspaceReply(id, type, err);
+        if (kind == "directory")
+        {
+            if (File.Exists(full)) return WorkspaceReply(id, type, "NOT_A_DIRECTORY");
+            if (!Directory.Exists(full))
+            {
+                string parent = Path.GetDirectoryName(full);
+                if (string.IsNullOrEmpty(parent) || !Directory.Exists(parent)) return WorkspaceReply(id, type, "NOT_FOUND");
+                try { Directory.CreateDirectory(full); }
+                catch (Exception ex) { return WorkspaceReply(id, type, MapWorkspaceIoError(ex)); }
+                if (File.Exists(full)) return WorkspaceReply(id, type, "NOT_A_DIRECTORY");
+            }
+            Dictionary<string, object> dirReply = WorkspaceReply(id, type, null);
+            dirReply["kind"] = "directory";
+            return dirReply;
+        }
+        if (Directory.Exists(full)) return WorkspaceReply(id, type, "NOT_A_FILE");
+        if (!File.Exists(full))
+        {
+            string parent = Path.GetDirectoryName(full);
+            if (string.IsNullOrEmpty(parent) || !Directory.Exists(parent)) return WorkspaceReply(id, type, "NOT_FOUND");
+            try
+            {
+                using (new FileStream(full, FileMode.CreateNew, FileAccess.Write, FileShare.None)) { }
+            }
+            catch (IOException)
+            {
+                if (Directory.Exists(full)) return WorkspaceReply(id, type, "NOT_A_FILE");
+                if (!File.Exists(full)) return WorkspaceReply(id, type, "IO");
+            }
+            catch (Exception ex) { return WorkspaceReply(id, type, MapWorkspaceIoError(ex)); }
+        }
+        Dictionary<string, object> reply = WorkspaceReply(id, type, null);
+        reply["kind"] = "file";
+        return reply;
+    }
+
+    // 递归删除时对 reparse point 只删链接本身，绝不进入链接目标
+    static void SafeDeleteWorkspaceDirectory(string dir)
+    {
+        FileAttributes attrs = File.GetAttributes(dir);
+        if ((attrs & FileAttributes.ReparsePoint) != 0)
+        {
+            Directory.Delete(dir, false);
+            return;
+        }
+        foreach (string entry in Directory.GetFileSystemEntries(dir))
+        {
+            FileAttributes child = File.GetAttributes(entry);
+            if ((child & FileAttributes.ReparsePoint) != 0)
+            {
+                if ((child & FileAttributes.Directory) != 0) Directory.Delete(entry, false);
+                else File.Delete(entry);
+            }
+            else if ((child & FileAttributes.Directory) != 0)
+            {
+                SafeDeleteWorkspaceDirectory(entry);
+            }
+            else
+            {
+                File.Delete(entry);
+            }
+        }
+        Directory.Delete(dir, false);
+    }
+
+    static Dictionary<string, object> WorkspaceDelete(string id, string type, string root, Dictionary<string, object> msg)
+    {
+        if (!WorkspaceHasString(msg, "path")) return WorkspaceReply(id, type, "BAD_REQUEST");
+        string full;
+        string err = ResolveWorkspacePath(root, msg["path"], out full, false);
+        if (err != null) return WorkspaceReply(id, type, err);
+        bool recursive = msg.ContainsKey("recursive") && msg["recursive"] is bool && (bool)msg["recursive"];
+        try
+        {
+            if (Directory.Exists(full))
+            {
+                if (recursive)
+                {
+                    SafeDeleteWorkspaceDirectory(full);
+                }
+                else
+                {
+                    if (Directory.GetFileSystemEntries(full).Length > 0) return WorkspaceReply(id, type, "DIRECTORY_NOT_EMPTY");
+                    Directory.Delete(full, false);
+                }
+            }
+            else if (File.Exists(full))
+            {
+                File.Delete(full);
+            }
+            else
+            {
+                return WorkspaceReply(id, type, "NOT_FOUND");
+            }
+        }
+        catch (Exception ex) { return WorkspaceReply(id, type, MapWorkspaceIoError(ex)); }
+        return WorkspaceReply(id, type, null);
+    }
+
+    static Dictionary<string, object> WorkspaceRename(string id, string type, string root, Dictionary<string, object> msg)
+    {
+        if (!WorkspaceHasString(msg, "from") || !WorkspaceHasString(msg, "to")) return WorkspaceReply(id, type, "BAD_REQUEST");
+        string src;
+        string dst;
+        string err = ResolveWorkspacePath(root, msg["from"], out src, false);
+        if (err != null) return WorkspaceReply(id, type, err);
+        err = ResolveWorkspacePath(root, msg["to"], out dst, false);
+        if (err != null) return WorkspaceReply(id, type, err);
+        bool srcDir = Directory.Exists(src);
+        bool srcFile = File.Exists(src);
+        if (!srcDir && !srcFile) return WorkspaceReply(id, type, "NOT_FOUND");
+        if (srcDir)
+        {
+            string srcPrefix = src.EndsWith(Path.DirectorySeparatorChar.ToString()) ? src : src + Path.DirectorySeparatorChar;
+            if (dst.StartsWith(srcPrefix, StringComparison.OrdinalIgnoreCase)) return WorkspaceReply(id, type, "INVALID_PATH");
+        }
+        if (string.Equals(src, dst, StringComparison.OrdinalIgnoreCase))
+        {
+            if (string.Equals(src, dst, StringComparison.Ordinal)) return WorkspaceReply(id, type, null);
+            string temp = Path.Combine(Path.GetDirectoryName(src), ".sidelight-case-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                if (srcDir)
+                {
+                    Directory.Move(src, temp);
+                    try { Directory.Move(temp, dst); }
+                    catch (Exception) { try { Directory.Move(temp, src); } catch (Exception) { } throw; }
+                }
+                else
+                {
+                    File.Move(src, temp);
+                    try { File.Move(temp, dst); }
+                    catch (Exception) { try { File.Move(temp, src); } catch (Exception) { } throw; }
+                }
+            }
+            catch (Exception ex) { return WorkspaceReply(id, type, MapWorkspaceIoError(ex)); }
+            return WorkspaceReply(id, type, null);
+        }
+        string parent = Path.GetDirectoryName(dst);
+        if (string.IsNullOrEmpty(parent) || !Directory.Exists(parent)) return WorkspaceReply(id, type, "NOT_FOUND");
+        if (File.Exists(dst) || Directory.Exists(dst)) return WorkspaceReply(id, type, "EXISTS");
+        try
+        {
+            if (srcDir) Directory.Move(src, dst);
+            else File.Move(src, dst);
+        }
+        catch (Exception ex) { return WorkspaceReply(id, type, MapWorkspaceIoError(ex)); }
+        return WorkspaceReply(id, type, null);
+    }
+
+    static Dictionary<string, object> WorkspaceStat(string id, string type, string root, Dictionary<string, object> msg)
+    {
+        if (!WorkspaceHasString(msg, "path")) return WorkspaceReply(id, type, "BAD_REQUEST");
+        string full;
+        string err = ResolveWorkspacePath(root, msg["path"], out full, true);
+        if (err != null) return WorkspaceReply(id, type, err);
+        if (Directory.Exists(full))
+        {
+            Dictionary<string, object> dirReply = WorkspaceReply(id, type, null);
+            dirReply["kind"] = "directory";
+            dirReply["size"] = 0;
+            dirReply["mtime"] = 0;
+            return dirReply;
+        }
+        if (File.Exists(full))
+        {
+            try
+            {
+                FileInfo info = new FileInfo(full);
+                Dictionary<string, object> fileReply = WorkspaceReply(id, type, null);
+                fileReply["kind"] = "file";
+                fileReply["size"] = info.Length;
+                fileReply["mtime"] = UnixMs(info.LastWriteTimeUtc);
+                return fileReply;
+            }
+            catch (Exception ex) { return WorkspaceReply(id, type, MapWorkspaceIoError(ex)); }
+        }
+        return WorkspaceReply(id, type, "NOT_FOUND");
+    }
+
+    static Dictionary<string, object> WorkspaceSame(string id, string type, string root, Dictionary<string, object> msg)
+    {
+        if (!WorkspaceHasString(msg, "a") || !WorkspaceHasString(msg, "b")) return WorkspaceReply(id, type, "BAD_REQUEST");
+        string a;
+        string b;
+        string err = ResolveWorkspacePath(root, msg["a"], out a, true);
+        if (err != null) return WorkspaceReply(id, type, err);
+        err = ResolveWorkspacePath(root, msg["b"], out b, true);
+        if (err != null) return WorkspaceReply(id, type, err);
+        Dictionary<string, object> reply = WorkspaceReply(id, type, null);
+        reply["same"] = string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+        return reply;
+    }
+
+    static Dictionary<string, object> WsFields(params object[] pairs)
+    {
+        Dictionary<string, object> map = new Dictionary<string, object>();
+        for (int i = 0; i + 1 < pairs.Length; i += 2) map[(string)pairs[i]] = pairs[i + 1];
+        return map;
+    }
+
+    // 无 WebView 自测：对空临时目录直接跑 token 操作（不经过选择器，不写 stateDir/workspaces.json）。
+    // 用法：Sidelight.exe --workspace-selftest <空临时目录> <结果 JSON 路径>；全过退出 0，否则 1。
+    static void RunWorkspaceSelfTest(string[] args)
+    {
+        string root = args[1];
+        string outPath = args[2];
+        List<Dictionary<string, object>> checks = new List<Dictionary<string, object>>();
+        bool allOk = true;
+        List<string> tempCleanup = new List<string>();
+        try
+        {
+            string rootFull = NormalizeWorkspaceRoot(root);
+            if (Directory.Exists(rootFull) && Directory.GetFileSystemEntries(rootFull).Length > 0)
+            {
+                throw new InvalidOperationException("selftest root must be an empty temp directory");
+            }
+            Directory.CreateDirectory(rootFull);
+            string token = NewWorkspaceToken();
+            RegisterWorkspaceForTest(token, rootFull);
+            Func<string, Dictionary<string, object>, Dictionary<string, object>> op = delegate(string type, Dictionary<string, object> fields)
+            {
+                return ExecuteWorkspaceOperation(type, "selftest", token, rootFull, fields);
+            };
+            Func<Dictionary<string, object>, bool> okOf = delegate(Dictionary<string, object> reply)
+            {
+                return reply.ContainsKey("ok") && reply["ok"] is bool && (bool)reply["ok"];
+            };
+            Func<Dictionary<string, object>, string> errorOf = delegate(Dictionary<string, object> reply)
+            {
+                return reply.ContainsKey("error") ? Convert.ToString(reply["error"]) : null;
+            };
+            Func<string, bool, string, bool> check = delegate(string name, bool ok, string detail)
+            {
+                Dictionary<string, object> row = new Dictionary<string, object>();
+                row["name"] = name;
+                row["ok"] = ok;
+                if (!string.IsNullOrEmpty(detail)) row["detail"] = detail;
+                checks.Add(row);
+                if (!ok) allOk = false;
+                return ok;
+            };
+            Func<Dictionary<string, object>, string, bool> expectError = delegate(Dictionary<string, object> reply, string code)
+            {
+                return !okOf(reply) && errorOf(reply) == code;
+            };
+
+            Dictionary<string, object> r = op("workspace-list", WsFields("path", ""));
+            check("list 空根目录", okOf(r) && r.ContainsKey("entries") && ((System.Collections.ICollection)r["entries"]).Count == 0, errorOf(r));
+            check("display name 取目录显示名", WorkspaceDisplayName(rootFull) == Path.GetFileName(rootFull.TrimEnd('\\', '/')), WorkspaceDisplayName(rootFull));
+
+            check("create 中文/空格目录", okOf(op("workspace-create", WsFields("path", "中文 目录", "kind", "directory"))), "");
+            check("create 中文/空格文件", okOf(op("workspace-create", WsFields("path", "中文 目录/笔记 一.md", "kind", "file"))), "");
+            string text = "# 标题\n第一行\n";
+            r = op("workspace-write", WsFields("path", "中文 目录/笔记 一.md", "encoding", "text", "data", text));
+            check("write 文本", okOf(r) && Convert.ToInt32(r["size"]) == Encoding.UTF8.GetByteCount(text), errorOf(r));
+            Dictionary<string, object> readB64 = op("workspace-read", WsFields("path", "中文 目录/笔记 一.md", "encoding", "base64"));
+            byte[] decoded = okOf(readB64) ? Convert.FromBase64String((string)readB64["data"]) : new byte[0];
+            check("read base64 与写入字节一致", okOf(readB64) && Convert.ToBase64String(decoded) == Convert.ToBase64String(Encoding.UTF8.GetBytes(text)), errorOf(readB64));
+            Dictionary<string, object> readText = op("workspace-read", WsFields("path", "中文 目录/笔记 一.md", "encoding", "text"));
+            check("read text 往返一致", okOf(readText) && (string)readText["data"] == text, errorOf(readText));
+
+            byte[] binary = new byte[] { 0, 1, 2, 255, 254, 10, 13 };
+            string binaryB64 = Convert.ToBase64String(binary);
+            check("write base64 二进制", okOf(op("workspace-write", WsFields("path", "中文 目录/数据 文件.bin", "encoding", "base64", "data", binaryB64))), "");
+            Dictionary<string, object> readBinary = op("workspace-read", WsFields("path", "中文 目录/数据 文件.bin", "encoding", "base64"));
+            check("read base64 二进制逐字节一致", okOf(readBinary) && (string)readBinary["data"] == binaryB64, errorOf(readBinary));
+
+            Dictionary<string, object> listed = op("workspace-list", WsFields("path", "中文 目录"));
+            bool hasNote = false;
+            bool hasBin = false;
+            if (okOf(listed) && listed.ContainsKey("entries"))
+            {
+                foreach (Dictionary<string, object> row in (List<Dictionary<string, object>>)listed["entries"])
+                {
+                    if ((string)row["name"] == "笔记 一.md" && (string)row["kind"] == "file") hasNote = true;
+                    if ((string)row["name"] == "数据 文件.bin" && (string)row["kind"] == "file") hasBin = true;
+                }
+            }
+            check("list 中文目录含中文/空格文件", hasNote && hasBin, errorOf(listed));
+
+            check("rename 中文/空格文件", okOf(op("workspace-rename", WsFields("from", "中文 目录/笔记 一.md", "to", "中文 目录/笔记 二.md"))), "");
+            check("rename 后旧名 NOT_FOUND", expectError(op("workspace-stat", WsFields("path", "中文 目录/笔记 一.md")), "NOT_FOUND"), "");
+            check("rename 后新名可读", okOf(op("workspace-read", WsFields("path", "中文 目录/笔记 二.md", "encoding", "text"))), "");
+
+            Dictionary<string, object> same = op("workspace-same", WsFields("a", "中文 目录/笔记 二.md", "b", "中文 目录/笔记 二.md"));
+            check("same 同路径为 true", okOf(same) && same["same"] is bool && (bool)same["same"], errorOf(same));
+            Dictionary<string, object> notSame = op("workspace-same", WsFields("a", "中文 目录/笔记 二.md", "b", "中文 目录/数据 文件.bin"));
+            check("same 不同文件为 false", okOf(notSame) && notSame["same"] is bool && !(bool)notSame["same"], errorOf(notSame));
+            check("create case.md", okOf(op("workspace-create", WsFields("path", "case.md", "kind", "file"))), "");
+            Dictionary<string, object> sameCase = op("workspace-same", WsFields("a", "case.md", "b", "CASE.md"));
+            check("same 大小写别名（Windows）", okOf(sameCase) && sameCase["same"] is bool && (bool)sameCase["same"], errorOf(sameCase));
+
+            check("create 递归删除夹具目录", okOf(op("workspace-create", WsFields("path", "锁定 目录", "kind", "directory"))) && okOf(op("workspace-create", WsFields("path", "锁定 目录/子", "kind", "directory"))) && okOf(op("workspace-create", WsFields("path", "锁定 目录/子/文件.md", "kind", "file"))), "");
+            check("delete 非空目录且不递归 → DIRECTORY_NOT_EMPTY", expectError(op("workspace-delete", WsFields("path", "锁定 目录", "recursive", false)), "DIRECTORY_NOT_EMPTY"), "");
+            check("delete 非空目录递归成功", okOf(op("workspace-delete", WsFields("path", "锁定 目录", "recursive", true))), "");
+            check("delete 递归后 NOT_FOUND", expectError(op("workspace-stat", WsFields("path", "锁定 目录")), "NOT_FOUND"), "");
+            check("create 夹具二", okOf(op("workspace-create", WsFields("path", "可删.md", "kind", "file"))) && okOf(op("workspace-delete", WsFields("path", "可删.md"))), "");
+            check("delete 不存在 → NOT_FOUND", expectError(op("workspace-delete", WsFields("path", "可删.md")), "NOT_FOUND"), "");
+
+            string absolutePath = Path.Combine(rootFull, "逃逸.md");
+            check("越界 ../ 拒绝", expectError(op("workspace-write", WsFields("path", "../escape.md", "encoding", "text", "data", "x")), "INVALID_PATH"), "");
+            check("越界 a/../../ 拒绝", expectError(op("workspace-read", WsFields("path", "中文 目录/../../escape.md", "encoding", "text")), "INVALID_PATH"), "");
+            check("绝对路径拒绝", expectError(op("workspace-read", WsFields("path", absolutePath, "encoding", "text")), "INVALID_PATH"), "");
+            check("以 / 开头拒绝", expectError(op("workspace-read", WsFields("path", "/etc/passwd", "encoding", "text")), "INVALID_PATH"), "");
+            check("反斜杠拒绝", expectError(op("workspace-write", WsFields("path", "a\\b.md", "encoding", "text", "data", "x")), "INVALID_PATH"), "");
+            check("盘符/冒号拒绝", expectError(op("workspace-write", WsFields("path", "C:/evil.md", "encoding", "text", "data", "x")), "INVALID_PATH"), "");
+            check("保留设备名拒绝", expectError(op("workspace-write", WsFields("path", "CON", "encoding", "text", "data", "x")), "INVALID_PATH"), "");
+            check("尾部点拒绝", expectError(op("workspace-write", WsFields("path", "bad.", "encoding", "text", "data", "x")), "INVALID_PATH"), "");
+            check("空路径写拒绝", expectError(op("workspace-write", WsFields("path", "", "encoding", "text", "data", "x")), "INVALID_PATH"), "");
+            check("类型不符：目录位置建目录 → NOT_A_DIRECTORY", expectError(op("workspace-create", WsFields("path", "中文 目录/笔记 二.md", "kind", "directory")), "NOT_A_DIRECTORY"), "");
+            check("类型不符：文件位置读目录 → NOT_A_FILE", expectError(op("workspace-read", WsFields("path", "中文 目录", "encoding", "text")), "NOT_A_FILE"), "");
+            check("create 覆盖目标夹具", okOf(op("workspace-create", WsFields("path", "别处.md", "kind", "file"))), "");
+            check("rename 目标已存在 → EXISTS 且不覆盖", expectError(op("workspace-rename", WsFields("from", "别处.md", "to", "中文 目录/笔记 二.md")), "EXISTS") && okOf(op("workspace-stat", WsFields("path", "别处.md"))), "");
+            check("rename 越界拒绝", expectError(op("workspace-rename", WsFields("from", "别处.md", "to", "../别处.md")), "INVALID_PATH"), "");
+            check("rename 目录进自身拒绝", expectError(op("workspace-rename", WsFields("from", "中文 目录", "to", "中文 目录/子")), "INVALID_PATH"), "");
+            check("token 为 64 位十六进制", IsValidWorkspaceToken(NewWorkspaceToken()) && IsValidWorkspaceToken(token) && !IsValidWorkspaceToken("bad") && !IsValidWorkspaceToken(null), "");
+
+            // 目录联接（junction）逃逸：宿主必须返回 SYMLINK，且外部文件保持原样
+            string outside = Path.Combine(Path.GetDirectoryName(rootFull), "sidelight-ws-outside-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(outside);
+            tempCleanup.Add(outside);
+            File.WriteAllText(Path.Combine(outside, "secret.txt"), "outside-secret", new UTF8Encoding(false));
+            string linkPath = Path.Combine(rootFull, "链接 点");
+            bool linked = false;
+            try
+            {
+                ProcessStartInfo mklink = new ProcessStartInfo("cmd.exe", "/c mklink /J \"" + linkPath + "\" \"" + outside + "\"");
+                mklink.UseShellExecute = false;
+                mklink.CreateNoWindow = true;
+                using (Process proc = Process.Start(mklink))
+                {
+                    if (proc != null) { proc.WaitForExit(5000); linked = proc.ExitCode == 0 && Directory.Exists(linkPath); }
+                }
+            }
+            catch (Exception) { linked = false; }
+            if (check("junction 创建夹具", linked, ""))
+            {
+                check("junction list → SYMLINK", expectError(op("workspace-list", WsFields("path", "链接 点")), "SYMLINK"), "");
+                check("junction 内读文件 → SYMLINK", expectError(op("workspace-read", WsFields("path", "链接 点/secret.txt", "encoding", "text")), "SYMLINK"), "");
+                check("junction 内写文件 → SYMLINK", expectError(op("workspace-write", WsFields("path", "链接 点/new.txt", "encoding", "text", "data", "x")), "SYMLINK"), "");
+                check("junction 递归删除 → SYMLINK", expectError(op("workspace-delete", WsFields("path", "链接 点", "recursive", true)), "SYMLINK"), "");
+                check("junction 外部文件未被改动", File.Exists(Path.Combine(outside, "secret.txt")) && !File.Exists(Path.Combine(outside, "new.txt")), "");
+                try { Directory.Delete(linkPath, false); } catch (Exception) { }
+            }
+            // 根下最终不应有临时文件残留
+            string[] leftovers = Directory.GetFiles(rootFull, ".sidelight-tmp-*", SearchOption.AllDirectories);
+            check("无原子写临时文件残留", leftovers.Length == 0, string.Join(",", leftovers));
+        }
+        catch (Exception ex)
+        {
+            allOk = false;
+            Dictionary<string, object> row = new Dictionary<string, object>();
+            row["name"] = "selftest exception";
+            row["ok"] = false;
+            row["detail"] = ex.GetType().Name + ": " + ex.Message;
+            checks.Add(row);
+        }
+        finally
+        {
+            foreach (string dir in tempCleanup) { try { Directory.Delete(dir, true); } catch (Exception) { } }
+            Dictionary<string, object> report = new Dictionary<string, object>();
+            report["ok"] = allOk;
+            report["checks"] = checks;
+            try { File.WriteAllText(outPath, json.Serialize(report), new UTF8Encoding(false)); } catch (Exception) { Environment.Exit(1); }
+        }
+        Environment.Exit(allOk ? 0 : 1);
+    }
+
+    // ---------- 本地 Git（工作区 token 版）----------
+    // 安全边界：
+    // 1. 目标只能是当前工作区：页面只发 workspace token，宿主从 workspaceRoots 解析根路径；
+    //    不接受页面传路径、命令、远程地址或参数（多余字段一律忽略）。
+    // 2. 只用 ProcessStartInfo 启动本机 Git，UseShellExecute=false，参数整组固定构造后逐项加引号，不经过 shell。
+    // 3. 命令白名单：rev-parse / --no-optional-locks status --porcelain=v2 --branch -z / remote / init /
+    //    ls-files -- .sidelight / add -A / commit -m / pull --ff-only / push / push -u。
+    // 4. 不提供 force、reset、merge、rebase 或任意 checkout；不自动 init 嵌套仓库，不自动提交，不加远程，不改 .gitignore。
+    // 5. 不下载、不安装 Git；不读写 token/密码，GIT_TERMINAL_PROMPT=0，认证交给系统 Git 凭据管理器。
+
+    const string GitSelfTestToken = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     class CapturedGitStream
     {
@@ -905,6 +1835,22 @@ static class Program
         public bool StderrTruncated;
         public bool TimedOut;
         public bool NotFound;
+    }
+
+    class GitStatusSnapshot
+    {
+        public string Branch;
+        public string BranchState = "unknown";
+        public string Upstream;
+        public int Ahead;
+        public int Behind;
+        public bool HasUpstreamCounts;
+        public bool UpstreamGone;
+        public List<Dictionary<string, object>> Files = new List<Dictionary<string, object>>();
+        public List<Dictionary<string, object>> Conflicts = new List<Dictionary<string, object>>();
+        public List<Dictionary<string, object>> Staged = new List<Dictionary<string, object>>();
+        public List<Dictionary<string, object>> Modified = new List<Dictionary<string, object>>();
+        public List<Dictionary<string, object>> Untracked = new List<Dictionary<string, object>>();
     }
 
     static CapturedGitStream ReadGitStream(Stream stream, int limit)
@@ -1028,6 +1974,14 @@ static class Program
             info.CreateNoWindow = true;
             info.RedirectStandardOutput = true;
             info.RedirectStandardError = true;
+            // 不让宿主进程环境里的 GIT_DIR 之类变量把 Git 目标改到别处；目标只能是 workingDirectory（当前工作区）。
+            info.EnvironmentVariables.Remove("GIT_DIR");
+            info.EnvironmentVariables.Remove("GIT_WORK_TREE");
+            info.EnvironmentVariables.Remove("GIT_INDEX_FILE");
+            info.EnvironmentVariables.Remove("GIT_OBJECT_DIRECTORY");
+            info.EnvironmentVariables.Remove("GIT_ALTERNATE_OBJECT_DIRECTORIES");
+            info.EnvironmentVariables.Remove("GIT_COMMON_DIR");
+            info.EnvironmentVariables.Remove("GIT_NAMESPACE");
             info.EnvironmentVariables["GIT_TERMINAL_PROMPT"] = "0";
             info.EnvironmentVariables["LC_ALL"] = "C";
             info.EnvironmentVariables["LANG"] = "C";
@@ -1097,7 +2051,7 @@ static class Program
     }
 
     // 错误详情给用户看，但 URL 里嵌的 user:password/token 不能回显；仓库根绝对路径也不回给页面。
-    static string SanitizeGitDetail(string raw)
+    static string SanitizeGitDetail(string raw, string root)
     {
         if (string.IsNullOrEmpty(raw)) return null;
         string text = raw.Replace("\0", "").Replace("\r\n", "\n").Replace('\r', '\n').Trim();
@@ -1106,18 +2060,18 @@ static class Program
             text,
             @"([A-Za-z][A-Za-z0-9+.-]*://)[^\s/@]+@",
             "$1***@");
-        if (!string.IsNullOrEmpty(gitRepoRoot))
+        if (!string.IsNullOrEmpty(root))
         {
-            string root = gitRepoRoot.TrimEnd('\\', '/');
-            if (root.Length >= 3)
+            string trimmed = root.TrimEnd('\\', '/');
+            if (trimmed.Length >= 3)
             {
                 text = System.Text.RegularExpressions.Regex.Replace(
                     text,
-                    System.Text.RegularExpressions.Regex.Escape(root),
+                    System.Text.RegularExpressions.Regex.Escape(trimmed),
                     "<仓库>",
                     System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-                string slashRoot = root.Replace('\\', '/');
-                if (slashRoot != root)
+                string slashRoot = trimmed.Replace('\\', '/');
+                if (slashRoot != trimmed)
                 {
                     text = System.Text.RegularExpressions.Regex.Replace(
                         text,
@@ -1148,52 +2102,78 @@ static class Program
         return "Git 仓库";
     }
 
-    static bool ResolveGitRepo(string startDirectory, out string root, out string error, out string detail)
+    static string NormalizeComparablePath(string path)
     {
-        root = null;
+        string full = Path.GetFullPath(path);
+        string pathRoot = Path.GetPathRoot(full);
+        if (!string.Equals(full, pathRoot, StringComparison.OrdinalIgnoreCase))
+        {
+            full = full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        }
+        return full;
+    }
+
+    static bool GitPathsEqual(string a, string b)
+    {
+        try
+        {
+            return string.Equals(NormalizeComparablePath(a), NormalizeComparablePath(b), StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    // 识别当前位置所在的仓库；不是仓库返回 NOT_A_REPO（不是异常，inspect 用它给 isRepo=false）。
+    static bool ProbeGitRepository(string startDirectory, out string repoRoot, out bool bare, out string error, out string detail)
+    {
+        repoRoot = null;
+        bare = false;
         error = null;
         detail = null;
         if (string.IsNullOrEmpty(startDirectory) || !Directory.Exists(startDirectory))
         {
-            error = "NOT_A_REPO";
+            error = "WORKSPACE_GONE";
             return false;
         }
-        GitProcessResult result = RunGit(startDirectory, new string[] { "rev-parse", "--show-toplevel" });
-        if (result.NotFound) { error = "GIT_NOT_FOUND"; return false; }
-        if (result.TimedOut) { error = "TIMEOUT"; return false; }
-        if (result.ExitCode != 0 || result.StdoutTruncated)
+        GitProcessResult top = RunGit(startDirectory, new string[] { "rev-parse", "--show-toplevel" });
+        if (top.NotFound) { error = "GIT_NOT_FOUND"; return false; }
+        if (top.TimedOut) { error = "TIMEOUT"; return false; }
+        if (top.StdoutTruncated) { error = "OUTPUT_TOO_LARGE"; return false; }
+        if (top.ExitCode == 0)
         {
-            error = result.StdoutTruncated ? "OUTPUT_TOO_LARGE" : "NOT_A_REPO";
-            detail = result.ExitCode != 0 ? CombineGitOutput(result) : null;
-            return false;
-        }
-        string raw = (result.Stdout ?? "").Trim();
-        if (raw.Length == 0)
-        {
-            error = "NOT_A_REPO";
-            return false;
-        }
-        try
-        {
-            string full = Path.GetFullPath(raw);
-            string pathRoot = Path.GetPathRoot(full);
-            if (!string.Equals(full, pathRoot, StringComparison.OrdinalIgnoreCase))
+            string raw = (top.Stdout ?? "").Trim();
+            if (raw.Length > 0)
             {
-                full = full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-            }
-            if (!Directory.Exists(full))
-            {
+                try
+                {
+                    string full = NormalizeComparablePath(raw);
+                    if (Directory.Exists(full)) { repoRoot = full; return true; }
+                }
+                catch (Exception) { }
                 error = "NOT_A_REPO";
                 return false;
             }
-            root = full;
-            return true;
         }
-        catch (Exception)
+        string topDetail = top.ExitCode != 0 ? CombineGitOutput(top) : null;
+        // 工作区本身可能是裸仓库（没有工作树，--show-toplevel 会失败）。
+        GitProcessResult bareProbe = RunGit(startDirectory, new string[] { "rev-parse", "--is-bare-repository" });
+        if (bareProbe.NotFound) { error = "GIT_NOT_FOUND"; return false; }
+        if (bareProbe.TimedOut) { error = "TIMEOUT"; return false; }
+        if (bareProbe.StdoutTruncated) { error = "OUTPUT_TOO_LARGE"; return false; }
+        if (bareProbe.ExitCode == 0 && (bareProbe.Stdout ?? "").Trim() == "true")
         {
-            error = "NOT_A_REPO";
-            return false;
+            try
+            {
+                string dir = NormalizeComparablePath(startDirectory);
+                if (Directory.Exists(dir)) { repoRoot = dir; bare = true; return true; }
+            }
+            catch (Exception) { }
         }
+        error = "NOT_A_REPO";
+        detail = topDetail;
+        return false;
     }
 
     // `.sidelight/` 只写进 `.git/info/exclude`（用 git rev-parse --git-path 兼容 linked worktree），
@@ -1234,20 +2214,15 @@ static class Program
         }
     }
 
-    static string GitResultType(string requestType)
-    {
-        return requestType == "git-open-repo" ? "git-repo-result" : requestType + "-result";
-    }
-
-    static Dictionary<string, object> BuildGitReply(string id, string requestType, string error, string detail, Dictionary<string, object> extra)
+    static Dictionary<string, object> BuildGitReply(string id, string requestType, string error, string detail, Dictionary<string, object> extra, string root)
     {
         Dictionary<string, object> reply = new Dictionary<string, object>();
         reply["v"] = 1;
-        reply["type"] = GitResultType(requestType);
+        reply["type"] = requestType + "-result";
         reply["id"] = id;
         reply["ok"] = error == null;
         if (error != null) reply["error"] = error;
-        string safeDetail = SanitizeGitDetail(detail);
+        string safeDetail = SanitizeGitDetail(detail, root);
         if (!string.IsNullOrEmpty(safeDetail)) reply["detail"] = safeDetail;
         if (extra != null)
         {
@@ -1296,80 +2271,61 @@ static class Program
         return rawId;
     }
 
-    static string PickGitRepository()
+    static bool IsGitRequestType(string type)
     {
-        using (FolderBrowserDialog dialog = new FolderBrowserDialog())
-        {
-            dialog.Description = "选择 Git 仓库";
-            dialog.ShowNewFolderButton = false;
-            DialogResult answer = mainForm != null && mainForm.IsHandleCreated ? dialog.ShowDialog(mainForm) : dialog.ShowDialog();
-            return answer == DialogResult.OK ? dialog.SelectedPath : null;
-        }
+        return type == "git-inspect" || type == "git-init" || type == "git-commit" || type == "git-pull" || type == "git-push";
     }
 
     static void HandleGitMessage(CoreWebView2 page, string type, Dictionary<string, object> msg)
     {
         string id = GitMessageId(msg);
+        if (!IsGitRequestType(type))
+        {
+            PostGitReply(page, BuildGitReply(id, type, "BAD_REQUEST", null, null, null));
+            return;
+        }
+        // 只读 token，不读 msg 里的 path / command / remote / args 之类字段。
+        object rawToken;
+        string token = msg != null && msg.TryGetValue("token", out rawToken) ? rawToken as string : null;
+        string root;
+        if (!IsValidWorkspaceToken(token) || !workspaceRoots.TryGetValue(token, out root) || string.IsNullOrEmpty(root))
+        {
+            Dictionary<string, object> rejected = BuildGitReply(id, type, "BAD_TOKEN", null, null, null);
+            LogGitReply(rejected);
+            PostGitReply(page, rejected);
+            return;
+        }
+        if (!Directory.Exists(root))
+        {
+            Dictionary<string, object> gone = BuildGitReply(id, type, "WORKSPACE_GONE", null, null, root);
+            LogGitReply(gone);
+            PostGitReply(page, gone);
+            return;
+        }
         if (Interlocked.CompareExchange(ref gitBusy, 1, 0) != 0)
         {
-            PostGitReply(page, BuildGitReply(id, type, "BUSY", null, null));
+            PostGitReply(page, BuildGitReply(id, type, "BUSY", null, null, root));
             return;
         }
-        if (type == "git-open-repo")
+        string message = null;
+        if (type == "git-commit" && msg != null)
         {
-            try
-            {
-                string selected = PickGitRepository();
-                if (string.IsNullOrEmpty(selected))
-                {
-                    Dictionary<string, object> cancelled = BuildGitReply(id, type, "CANCELLED", null, null);
-                    LogGitReply(cancelled);
-                    PostGitReply(page, cancelled);
-                    return;
-                }
-                string root;
-                string error;
-                string detail;
-                if (!ResolveGitRepo(selected, out root, out error, out detail))
-                {
-                    Dictionary<string, object> failed = BuildGitReply(id, type, error, detail, null);
-                    LogGitReply(failed);
-                    PostGitReply(page, failed);
-                    return;
-                }
-                gitRepoRoot = root;
-                string excludeDetail;
-                // 打开时先尽力写；写失败不阻止浏览状态，但提交前会再次检查并以 EXCLUDE_FAILED 拦住。
-                if (!EnsureGitSidelightExcluded(root, out excludeDetail)) Log("git exclude write failed");
-                Dictionary<string, object> extra = new Dictionary<string, object>();
-                extra["repoName"] = GitRepoDisplayName(root);
-                Dictionary<string, object> okReply = BuildGitReply(id, type, null, null, extra);
-                LogGitReply(okReply);
-                PostGitReply(page, okReply);
-            }
-            catch (Exception ex)
-            {
-                Log("git open failed " + ex.GetType().Name);
-                PostGitReply(page, BuildGitReply(id, type, "GIT_FAILED", null, null));
-            }
-            finally
-            {
-                Interlocked.Exchange(ref gitBusy, 0);
-            }
-            return;
+            object rawMessage;
+            if (msg.TryGetValue("message", out rawMessage)) message = rawMessage as string;
         }
+        string capturedRoot = root;
         Task.Run(delegate
         {
             try
             {
-                Dictionary<string, object> reply = ExecuteGitOperation(id, type, msg);
+                Dictionary<string, object> reply = ExecuteGitRequest(id, type, message, capturedRoot);
                 LogGitReply(reply);
                 PostGitReply(page, reply);
             }
             catch (Exception ex)
             {
                 Log("git operation failed " + ex.GetType().Name);
-                PostGitReply(page, BuildGitReply(id, type, "GIT_FAILED", null, null));
+                PostGitReply(page, BuildGitReply(id, type, "GIT_FAILED", null, null, capturedRoot));
             }
             finally
             {
@@ -1378,171 +2334,382 @@ static class Program
         });
     }
 
-    static Dictionary<string, object> ExecuteGitOperation(string id, string type, Dictionary<string, object> msg)
+    static Dictionary<string, object> ExecuteGitRequest(string id, string type, string message, string workspaceRoot)
     {
         string error = null;
         string detail = null;
         Dictionary<string, object> extra = null;
-        if (type == "git-status")
+        string detailRoot = workspaceRoot;
+        if (type == "git-inspect")
         {
-            error = ReadGitStatus(out extra, out detail);
+            string repoRootForDetail;
+            extra = InspectGit(workspaceRoot, out error, out detail, out repoRootForDetail);
+            if (!string.IsNullOrEmpty(repoRootForDetail)) detailRoot = repoRootForDetail;
+        }
+        else if (type == "git-init")
+        {
+            extra = InitGit(workspaceRoot, out error, out detail);
         }
         else if (type == "git-commit")
         {
-            string message = null;
-            object rawMessage;
-            if (msg != null && msg.TryGetValue("message", out rawMessage)) message = rawMessage as string;
-            error = CommitGit(message, out detail, out extra);
+            error = CommitGit(workspaceRoot, message, out detail);
         }
         else if (type == "git-pull")
         {
-            error = PullGit(out detail);
+            error = PullGit(workspaceRoot, out detail);
         }
         else if (type == "git-push")
         {
-            error = PushGit(out detail);
+            error = PushGit(workspaceRoot, out detail);
         }
         else
         {
-            error = "GIT_FAILED";
+            error = "BAD_REQUEST";
         }
-        return BuildGitReply(id, type, error, detail, extra);
+        return BuildGitReply(id, type, error, detail, extra, detailRoot);
     }
 
-    static List<Dictionary<string, object>> ParseGitPorcelainStatus(
-        string output,
-        out string branch,
-        out string branchState,
-        out string upstream,
-        out int ahead,
-        out int behind)
+    static string NormalizeGitXY(string xy)
     {
-        branch = null;
-        branchState = "unknown";
-        upstream = null;
-        ahead = 0;
-        behind = 0;
-        List<Dictionary<string, object>> files = new List<Dictionary<string, object>>();
-        if (string.IsNullOrEmpty(output)) return files;
+        if (string.IsNullOrEmpty(xy) || xy.Length < 2) return "  ";
+        char x = xy[0] == '.' ? ' ' : xy[0];
+        char y = xy[1] == '.' ? ' ' : xy[1];
+        return new string(new char[] { x, y });
+    }
+
+    static void AddGitStatusFile(GitStatusSnapshot snapshot, string xy, string path, string originalPath, bool conflictRecord, bool untracked)
+    {
+        Dictionary<string, object> file = new Dictionary<string, object>();
+        file["path"] = path;
+        file["status"] = xy;
+        if (!string.IsNullOrEmpty(originalPath)) file["originalPath"] = originalPath;
+        snapshot.Files.Add(file);
+        if (untracked) { snapshot.Untracked.Add(file); return; }
+        if (conflictRecord) { snapshot.Conflicts.Add(file); return; }
+        if (xy.Length >= 2)
+        {
+            if (xy[0] != ' ') snapshot.Staged.Add(file);
+            if (xy[1] != ' ') snapshot.Modified.Add(file);
+        }
+    }
+
+    // `git status --porcelain=v2 --branch -z` 的解析：-z 下路径不转义，字段以 NUL 分隔。
+    // 1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>
+    // 2 <XY> ... <X><score> <path>\0<origPath>
+    // u <XY> ... <path>
+    // ? <path>
+    static bool TryParseGitStatusV2(string output, out GitStatusSnapshot snapshot)
+    {
+        snapshot = new GitStatusSnapshot();
+        if (string.IsNullOrEmpty(output)) return true;
         string[] fields = output.Split('\0');
         int index = 0;
-        if (fields.Length > 0 && fields[0].StartsWith("## ", StringComparison.Ordinal))
-        {
-            string header = fields[0].Substring(3);
-            if (header.StartsWith("No commits yet on ", StringComparison.Ordinal))
-            {
-                branchState = "unborn";
-                branch = header.Substring("No commits yet on ".Length);
-            }
-            else if (header.StartsWith("Initial commit on ", StringComparison.Ordinal))
-            {
-                branchState = "unborn";
-                branch = header.Substring("Initial commit on ".Length);
-            }
-            else if (header.StartsWith("HEAD (no branch)", StringComparison.Ordinal))
-            {
-                branchState = "detached";
-            }
-            else
-            {
-                branchState = "branch";
-                string summary = header;
-                string tracking = "";
-                int infoStart = header.LastIndexOf(" [", StringComparison.Ordinal);
-                if (infoStart >= 0 && header.EndsWith("]", StringComparison.Ordinal))
-                {
-                    summary = header.Substring(0, infoStart);
-                    tracking = header.Substring(infoStart + 2, header.Length - infoStart - 3);
-                }
-                int dots = summary.IndexOf("...", StringComparison.Ordinal);
-                if (dots >= 0)
-                {
-                    branch = summary.Substring(0, dots);
-                    upstream = summary.Substring(dots + 3);
-                }
-                else
-                {
-                    branch = summary;
-                }
-                System.Text.RegularExpressions.Match aheadMatch =
-                    System.Text.RegularExpressions.Regex.Match(tracking, @"\bahead (\d+)");
-                if (aheadMatch.Success) int.TryParse(aheadMatch.Groups[1].Value, out ahead);
-                System.Text.RegularExpressions.Match behindMatch =
-                    System.Text.RegularExpressions.Regex.Match(tracking, @"\bbehind (\d+)");
-                if (behindMatch.Success) int.TryParse(behindMatch.Groups[1].Value, out behind);
-            }
-            index = 1;
-        }
         while (index < fields.Length)
         {
             string entry = fields[index];
             index += 1;
-            if (string.IsNullOrEmpty(entry)) continue;
-            if (entry.Length < 4 || entry[2] != ' ') continue;
-            string xy = entry.Substring(0, 2);
-            string path = entry.Substring(3);
-            string originalPath = null;
-            if (xy.IndexOf('R') >= 0 || xy.IndexOf('C') >= 0)
+            if (entry.Length == 0) continue;
+            if (entry.StartsWith("# ", StringComparison.Ordinal))
             {
-                if (index < fields.Length) originalPath = fields[index];
-                index += 1;
+                string line = entry.Substring(2);
+                if (line.StartsWith("branch.oid ", StringComparison.Ordinal))
+                {
+                    string oid = line.Substring("branch.oid ".Length).Trim();
+                    if (oid == "(initial)") snapshot.BranchState = "unborn";
+                }
+                else if (line.StartsWith("branch.head ", StringComparison.Ordinal))
+                {
+                    string head = line.Substring("branch.head ".Length).Trim();
+                    if (head == "(detached)")
+                    {
+                        snapshot.Branch = null;
+                        snapshot.BranchState = "detached";
+                    }
+                    else
+                    {
+                        snapshot.Branch = head;
+                        if (snapshot.BranchState != "unborn") snapshot.BranchState = "branch";
+                    }
+                }
+                else if (line.StartsWith("branch.upstream ", StringComparison.Ordinal))
+                {
+                    snapshot.Upstream = line.Substring("branch.upstream ".Length).Trim();
+                }
+                else if (line.StartsWith("branch.ab ", StringComparison.Ordinal))
+                {
+                    string rest = line.Substring("branch.ab ".Length).Trim();
+                    string[] parts = rest.Split(' ');
+                    foreach (string part in parts)
+                    {
+                        if (part.StartsWith("+", StringComparison.Ordinal)) int.TryParse(part.Substring(1), out snapshot.Ahead);
+                        else if (part.StartsWith("-", StringComparison.Ordinal)) int.TryParse(part.Substring(1), out snapshot.Behind);
+                    }
+                    snapshot.HasUpstreamCounts = true;
+                }
+                continue;
             }
-            Dictionary<string, object> file = new Dictionary<string, object>();
-            file["path"] = path;
-            file["status"] = xy;
-            if (!string.IsNullOrEmpty(originalPath)) file["originalPath"] = originalPath;
-            files.Add(file);
+            char kind = entry[0];
+            if (kind == '?' && entry.Length > 2 && entry[1] == ' ')
+            {
+                AddGitStatusFile(snapshot, "??", entry.Substring(2), null, false, true);
+                continue;
+            }
+            if (kind == '1' || kind == '2')
+            {
+                int limit = kind == '1' ? 9 : 10;
+                string[] parts = entry.Split(new char[] { ' ' }, limit);
+                if (parts.Length < limit) continue;
+                string xy = NormalizeGitXY(parts[1]);
+                string path = parts[limit - 1];
+                if (path.Length == 0) continue;
+                string originalPath = null;
+                if (kind == '2')
+                {
+                    if (index < fields.Length) originalPath = fields[index];
+                    index += 1;
+                }
+                AddGitStatusFile(snapshot, xy, path, originalPath, false, false);
+                continue;
+            }
+            if (kind == 'u')
+            {
+                string[] parts = entry.Split(new char[] { ' ' }, 11);
+                if (parts.Length < 11) continue;
+                string xy = NormalizeGitXY(parts[1]);
+                string path = parts[10];
+                if (path.Length == 0) continue;
+                AddGitStatusFile(snapshot, xy, path, null, true, false);
+                continue;
+            }
+            // '!'（ignored）不请求；未知记录忽略。
         }
-        return files;
+        // 文档：branch.ab 只在有上游且上游引用存在时出现；只有 branch.upstream 没有 branch.ab = 上游已删除。
+        if (!string.IsNullOrEmpty(snapshot.Upstream) && !snapshot.HasUpstreamCounts) snapshot.UpstreamGone = true;
+        if (snapshot.BranchState == "unknown" && !string.IsNullOrEmpty(snapshot.Branch)) snapshot.BranchState = "branch";
+        return true;
     }
 
-    static string ReadGitStatus(out Dictionary<string, object> extra, out string detail)
+    static bool TryReadGitRemotes(string repoRoot, out List<string> remotes, out string error, out string detail)
     {
-        extra = null;
+        remotes = new List<string>();
+        error = null;
         detail = null;
-        if (string.IsNullOrEmpty(gitRepoRoot)) return "NO_REPO";
-        GitProcessResult result = RunGit(gitRepoRoot, new string[]
+        GitProcessResult result = RunGit(repoRoot, new string[] { "remote" });
+        if (result.NotFound) { error = "GIT_NOT_FOUND"; return false; }
+        if (result.TimedOut) { error = "TIMEOUT"; return false; }
+        if (result.StdoutTruncated) { error = "OUTPUT_TOO_LARGE"; return false; }
+        if (result.ExitCode != 0) { error = "GIT_FAILED"; detail = CombineGitOutput(result); return false; }
+        string[] lines = (result.Stdout ?? "").Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
+        foreach (string raw in lines)
         {
-            "status", "--porcelain=v1", "-z", "--branch", "--untracked-files=all"
+            string name = raw.Trim();
+            if (name.Length > 0) remotes.Add(name);
+        }
+        return true;
+    }
+
+    // 只读检查：一次返回安装情况、仓库信息、分支/同步、进行中的合并状态、文件分组与远程列表。
+    static Dictionary<string, object> InspectGit(string workspaceRoot, out string error, out string detail, out string detailRoot)
+    {
+        error = null;
+        detail = null;
+        detailRoot = workspaceRoot;
+        Dictionary<string, object> extra = new Dictionary<string, object>();
+        extra["installed"] = false;
+        extra["isRepo"] = false;
+        extra["workspaceName"] = WorkspaceDisplayName(workspaceRoot);
+
+        GitProcessResult version = RunGit(workspaceRoot, new string[] { "--version" });
+        if (version.NotFound) return extra;
+        if (version.TimedOut) { error = "TIMEOUT"; return extra; }
+        extra["installed"] = true;
+
+        string repoRoot;
+        bool bare;
+        string probeError;
+        string probeDetail;
+        bool probeOk = ProbeGitRepository(workspaceRoot, out repoRoot, out bare, out probeError, out probeDetail);
+        if (!probeOk)
+        {
+            if (probeError == "NOT_A_REPO")
+            {
+                extra["isRepo"] = false;
+                extra["insideParent"] = false;
+                extra["bare"] = false;
+                detail = probeDetail;
+                return extra;
+            }
+            if (probeError == "GIT_NOT_FOUND") { extra["installed"] = false; return extra; }
+            error = probeError;
+            detail = probeDetail;
+            return extra;
+        }
+
+        detailRoot = repoRoot;
+        bool insideParent = !bare && !GitPathsEqual(repoRoot, workspaceRoot);
+        extra["isRepo"] = true;
+        extra["bare"] = bare;
+        extra["insideParent"] = insideParent;
+        extra["repoName"] = GitRepoDisplayName(repoRoot);
+        extra["branch"] = null;
+        extra["branchState"] = "unknown";
+        extra["upstream"] = null;
+        extra["upstreamGone"] = false;
+        extra["ahead"] = 0;
+        extra["behind"] = 0;
+        extra["merging"] = false;
+        extra["rebasing"] = false;
+        extra["cherryPicking"] = false;
+        extra["files"] = new List<Dictionary<string, object>>();
+        extra["conflicts"] = new List<Dictionary<string, object>>();
+        extra["staged"] = new List<Dictionary<string, object>>();
+        extra["modified"] = new List<Dictionary<string, object>>();
+        extra["untracked"] = new List<Dictionary<string, object>>();
+        extra["remotes"] = new List<string>();
+
+        List<string> remotes;
+        string remoteError;
+        string remoteDetail;
+        if (!TryReadGitRemotes(repoRoot, out remotes, out remoteError, out remoteDetail))
+        {
+            error = remoteError;
+            detail = remoteDetail;
+            return extra;
+        }
+        extra["remotes"] = remotes;
+        if (bare) return extra;
+
+        GitProcessResult statusResult = RunGit(repoRoot, new string[]
+        {
+            "--no-optional-locks", "status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"
         });
-        if (result.NotFound) return "GIT_NOT_FOUND";
-        if (result.TimedOut) return "TIMEOUT";
-        if (result.StdoutTruncated) return "OUTPUT_TOO_LARGE";
-        if (result.ExitCode != 0)
+        if (statusResult.NotFound) { extra["installed"] = false; return extra; }
+        if (statusResult.TimedOut) { error = "TIMEOUT"; return extra; }
+        if (statusResult.StdoutTruncated) { error = "OUTPUT_TOO_LARGE"; return extra; }
+        if (statusResult.ExitCode != 0)
         {
-            detail = CombineGitOutput(result);
-            return "GIT_FAILED";
+            error = "GIT_FAILED";
+            detail = CombineGitOutput(statusResult);
+            return extra;
         }
-        string branch;
-        string branchState;
-        string upstream;
-        int ahead;
-        int behind;
-        List<Dictionary<string, object>> files;
-        try
+        GitStatusSnapshot snapshot;
+        if (!TryParseGitStatusV2(statusResult.Stdout, out snapshot)) { error = "GIT_FAILED"; return extra; }
+        extra["branch"] = snapshot.Branch;
+        extra["branchState"] = snapshot.BranchState;
+        extra["upstream"] = snapshot.Upstream;
+        extra["upstreamGone"] = snapshot.UpstreamGone;
+        extra["ahead"] = snapshot.Ahead;
+        extra["behind"] = snapshot.Behind;
+        extra["files"] = snapshot.Files;
+        extra["conflicts"] = snapshot.Conflicts;
+        extra["staged"] = snapshot.Staged;
+        extra["modified"] = snapshot.Modified;
+        extra["untracked"] = snapshot.Untracked;
+
+        // 合并/变基/拣选状态看 git 自己的元数据文件（只读）。
+        GitProcessResult gitDirResult = RunGit(repoRoot, new string[] { "rev-parse", "--git-dir" });
+        if (gitDirResult.NotFound) { extra["installed"] = false; return extra; }
+        if (gitDirResult.TimedOut) { error = "TIMEOUT"; return extra; }
+        if (gitDirResult.StdoutTruncated) { error = "OUTPUT_TOO_LARGE"; return extra; }
+        if (gitDirResult.ExitCode != 0)
         {
-            files = ParseGitPorcelainStatus(result.Stdout, out branch, out branchState, out upstream, out ahead, out behind);
+            error = "GIT_FAILED";
+            detail = CombineGitOutput(gitDirResult);
+            return extra;
         }
-        catch (Exception)
+        string gitDirRaw = (gitDirResult.Stdout ?? "").Trim();
+        if (gitDirRaw.Length > 0)
         {
-            return "GIT_FAILED";
+            try
+            {
+                string gitDir = Path.IsPathRooted(gitDirRaw)
+                    ? Path.GetFullPath(gitDirRaw)
+                    : Path.GetFullPath(Path.Combine(repoRoot, gitDirRaw));
+                extra["merging"] = File.Exists(Path.Combine(gitDir, "MERGE_HEAD"));
+                extra["cherryPicking"] = File.Exists(Path.Combine(gitDir, "CHERRY_PICK_HEAD"));
+                extra["rebasing"] = Directory.Exists(Path.Combine(gitDir, "rebase-merge"))
+                    || Directory.Exists(Path.Combine(gitDir, "rebase-apply"));
+            }
+            catch (Exception) { }
         }
-        extra = new Dictionary<string, object>();
-        extra["repoName"] = GitRepoDisplayName(gitRepoRoot);
-        extra["branch"] = branch;
-        extra["branchState"] = branchState;
-        if (!string.IsNullOrEmpty(upstream)) extra["upstream"] = upstream;
-        extra["ahead"] = ahead;
-        extra["behind"] = behind;
-        extra["files"] = files;
-        return null;
+        return extra;
     }
 
-    static string CommitGit(string rawMessage, out string detail, out Dictionary<string, object> extra)
+    // 只允许当前工作区根就是仓库根（非裸仓库）；在上级仓库内或不在这里时一律不做写操作。
+    static bool RequireGitWorktreeRoot(string workspaceRoot, out string error, out string detail)
+    {
+        error = null;
+        detail = null;
+        string repoRoot;
+        bool bare;
+        string probeError;
+        string probeDetail;
+        if (!ProbeGitRepository(workspaceRoot, out repoRoot, out bare, out probeError, out probeDetail))
+        {
+            error = probeError;
+            detail = probeDetail;
+            return false;
+        }
+        if (bare) { error = "BARE_REPO"; return false; }
+        if (!GitPathsEqual(repoRoot, workspaceRoot)) { error = "INSIDE_PARENT_REPO"; return false; }
+        return true;
+    }
+
+    // 只对当前工作区根：`git init`（不传 -b，遵循 init.defaultBranch）；成功后写 info/exclude。
+    // 不自动提交、不加远程、不改 .gitignore；在上级仓库内拒绝初始化嵌套仓库。
+    static Dictionary<string, object> InitGit(string workspaceRoot, out string error, out string detail)
+    {
+        error = null;
+        detail = null;
+        Dictionary<string, object> extra = new Dictionary<string, object>();
+        string repoRoot;
+        bool bare;
+        string probeError;
+        string probeDetail;
+        if (ProbeGitRepository(workspaceRoot, out repoRoot, out bare, out probeError, out probeDetail))
+        {
+            if (bare) { error = "BARE_REPO"; return null; }
+            if (!GitPathsEqual(repoRoot, workspaceRoot)) { error = "INSIDE_PARENT_REPO"; return null; }
+            if (!EnsureGitSidelightExcluded(workspaceRoot, out detail)) { error = "EXCLUDE_FAILED"; return null; }
+            extra["initialized"] = false;
+            extra["already"] = true;
+            extra["repoName"] = GitRepoDisplayName(repoRoot);
+            return extra;
+        }
+        if (probeError != "NOT_A_REPO")
+        {
+            error = probeError;
+            detail = probeDetail;
+            return null;
+        }
+        GitProcessResult init = RunGit(workspaceRoot, new string[] { "init" });
+        if (init.NotFound) { error = "GIT_NOT_FOUND"; return null; }
+        if (init.TimedOut) { error = "TIMEOUT"; return null; }
+        if (init.StdoutTruncated || init.StderrTruncated) { error = "OUTPUT_TOO_LARGE"; return null; }
+        if (init.ExitCode != 0)
+        {
+            error = "INIT_FAILED";
+            detail = CombineGitOutput(init);
+            return null;
+        }
+        string excludeDetail;
+        if (!EnsureGitSidelightExcluded(workspaceRoot, out excludeDetail))
+        {
+            error = "EXCLUDE_FAILED";
+            detail = excludeDetail;
+            return null;
+        }
+        extra["initialized"] = true;
+        extra["already"] = false;
+        extra["repoName"] = WorkspaceDisplayName(workspaceRoot);
+        return extra;
+    }
+
+    static string CommitGit(string root, string rawMessage, out string detail)
     {
         detail = null;
-        extra = null;
-        if (string.IsNullOrEmpty(gitRepoRoot)) return "NO_REPO";
+        string rootError;
+        if (!RequireGitWorktreeRoot(root, out rootError, out detail)) return rootError;
         if (rawMessage == null) return "BAD_MESSAGE";
         string message = rawMessage.Replace("\r\n", "\n").Replace('\r', '\n').Trim();
         if (message.Length == 0) return "BAD_MESSAGE";
@@ -1550,14 +2717,14 @@ static class Program
         if (message.IndexOf('\0') >= 0) return "BAD_MESSAGE";
 
         string excludeDetail;
-        if (!EnsureGitSidelightExcluded(gitRepoRoot, out excludeDetail))
+        if (!EnsureGitSidelightExcluded(root, out excludeDetail))
         {
             detail = excludeDetail;
             return "EXCLUDE_FAILED";
         }
 
         // 已跟踪的 `.sidelight` 不受 info/exclude 约束。先检查并在暂存之前拒绝，避免把缓存带进提交。
-        GitProcessResult tracked = RunGit(gitRepoRoot, new string[] { "ls-files", "--", ".sidelight" });
+        GitProcessResult tracked = RunGit(root, new string[] { "ls-files", "--", ".sidelight" });
         if (tracked.NotFound) return "GIT_NOT_FOUND";
         if (tracked.TimedOut) return "TIMEOUT";
         if (tracked.StdoutTruncated) return "OUTPUT_TOO_LARGE";
@@ -1568,16 +2735,17 @@ static class Program
         }
         if (!string.IsNullOrEmpty((tracked.Stdout ?? "").Trim())) return "SIDELIGHT_TRACKED";
 
-        GitProcessResult add = RunGit(gitRepoRoot, new string[] { "add", "-A" });
+        GitProcessResult add = RunGit(root, new string[] { "add", "-A" });
         if (add.NotFound) return "GIT_NOT_FOUND";
         if (add.TimedOut) return "TIMEOUT";
+        if (add.StdoutTruncated || add.StderrTruncated) return "OUTPUT_TOO_LARGE";
         if (add.ExitCode != 0)
         {
             detail = CombineGitOutput(add);
             return "ADD_FAILED";
         }
 
-        GitProcessResult commit = RunGit(gitRepoRoot, new string[] { "commit", "-m", message });
+        GitProcessResult commit = RunGit(root, new string[] { "commit", "-m", message });
         if (commit.NotFound) return "GIT_NOT_FOUND";
         if (commit.TimedOut) return "TIMEOUT";
         if (commit.ExitCode != 0)
@@ -1587,6 +2755,11 @@ static class Program
             if (lower.Contains("nothing to commit") || lower.Contains("nothing added to commit") || lower.Contains("no changes added to commit"))
             {
                 return "NOTHING_TO_COMMIT";
+            }
+            if (LooksLikeIdentityFailure(lower))
+            {
+                detail = output;
+                return "IDENTITY_MISSING";
             }
             detail = output;
             return "COMMIT_FAILED";
@@ -1603,12 +2776,23 @@ static class Program
         return false;
     }
 
+    static bool LooksLikeIdentityFailure(string lower)
+    {
+        return ContainsAny(lower, new string[] {
+            "please tell me who you are", "unable to auto-detect email address", "unable to auto-detect email",
+            "author identity unknown", "committer identity unknown", "empty ident name",
+            "no email was given and auto-detection is disabled"
+        });
+    }
+
     static string ClassifyRemoteFailure(string output, bool pull)
     {
         string lower = (output ?? "").ToLowerInvariant();
         if (ContainsAny(lower, new string[] {
             "could not read username", "could not read password", "terminal prompts disabled",
-            "authentication failed", "permission denied", "host key verification failed"
+            "authentication failed", "permission denied", "host key verification failed",
+            "invalid username or password", "invalid username or token",
+            "the requested url returned error: 401", "the requested url returned error: 403"
         }))
         {
             return "AUTH_FAILED";
@@ -1657,11 +2841,12 @@ static class Program
         return "PUSH_FAILED";
     }
 
-    static string PullGit(out string detail)
+    static string PullGit(string root, out string detail)
     {
         detail = null;
-        if (string.IsNullOrEmpty(gitRepoRoot)) return "NO_REPO";
-        GitProcessResult result = RunGit(gitRepoRoot, new string[] { "pull", "--ff-only" });
+        string rootError;
+        if (!RequireGitWorktreeRoot(root, out rootError, out detail)) return rootError;
+        GitProcessResult result = RunGit(root, new string[] { "pull", "--ff-only" });
         if (result.NotFound) return "GIT_NOT_FOUND";
         if (result.TimedOut) return "TIMEOUT";
         if (result.ExitCode == 0) return null;
@@ -1670,11 +2855,66 @@ static class Program
         return ClassifyRemoteFailure(output, true);
     }
 
-    static string PushGit(out string detail)
+    static string ReadGitBranchForRemote(string root, out GitStatusSnapshot snapshot, out string detail)
+    {
+        snapshot = null;
+        detail = null;
+        GitProcessResult result = RunGit(root, new string[]
+        {
+            "--no-optional-locks", "status", "--porcelain=v2", "--branch", "-z"
+        });
+        if (result.NotFound) return "GIT_NOT_FOUND";
+        if (result.TimedOut) return "TIMEOUT";
+        if (result.StdoutTruncated) return "OUTPUT_TOO_LARGE";
+        if (result.ExitCode != 0)
+        {
+            detail = CombineGitOutput(result);
+            return "GIT_FAILED";
+        }
+        GitStatusSnapshot parsed;
+        if (!TryParseGitStatusV2(result.Stdout, out parsed)) return "GIT_FAILED";
+        snapshot = parsed;
+        return null;
+    }
+
+    // 普通 push（已有上游且上游引用存在）或首次发布：无有效上游时只在 origin / 唯一远程上
+    // 执行 `git push -u <remote> <branch>`；多个远程且没有 origin 时不猜。绝不 force。
+    static string PushGit(string root, out string detail)
     {
         detail = null;
-        if (string.IsNullOrEmpty(gitRepoRoot)) return "NO_REPO";
-        GitProcessResult result = RunGit(gitRepoRoot, new string[] { "push" });
+        string rootError;
+        if (!RequireGitWorktreeRoot(root, out rootError, out detail)) return rootError;
+        GitStatusSnapshot snapshot;
+        string statusError = ReadGitBranchForRemote(root, out snapshot, out detail);
+        if (statusError != null) return statusError;
+        if (snapshot.BranchState == "detached" || string.IsNullOrEmpty(snapshot.Branch)) return "DETACHED_HEAD";
+        if (snapshot.BranchState == "unborn") return "UNBORN_BRANCH";
+        bool hasUpstream = !string.IsNullOrEmpty(snapshot.Upstream) && !snapshot.UpstreamGone;
+        string[] args;
+        if (hasUpstream)
+        {
+            args = new string[] { "push" };
+        }
+        else
+        {
+            List<string> remotes;
+            string remoteError;
+            if (!TryReadGitRemotes(root, out remotes, out remoteError, out detail)) return remoteError;
+            string remote = null;
+            foreach (string name in remotes)
+            {
+                if (name == "origin") { remote = "origin"; break; }
+            }
+            if (remote == null)
+            {
+                if (remotes.Count == 0) return "NO_REMOTE";
+                if (remotes.Count > 1) return "MULTIPLE_REMOTES";
+                remote = remotes[0];
+            }
+            if (remote.Length == 0 || remote[0] == '-' || snapshot.Branch[0] == '-') return "BAD_REQUEST";
+            args = new string[] { "push", "-u", remote, snapshot.Branch };
+        }
+        GitProcessResult result = RunGit(root, args);
         if (result.NotFound) return "GIT_NOT_FOUND";
         if (result.TimedOut) return "TIMEOUT";
         if (result.ExitCode == 0) return null;
@@ -1683,42 +2923,31 @@ static class Program
         return ClassifyRemoteFailure(output, false);
     }
 
-    // 仅命令行验收入口，不接页面消息：`Sidelight.exe --git-selftest <repo> <status|commit|pull|push> <out.json> [message]`。
-    // 复用上面的生产函数，便于用临时仓库验证固定参数、输出解析、无远程失败路径与提交排除规则。
+    // 仅命令行验收入口，不接页面消息：`Sidelight.exe --git-selftest <workspace> <inspect|init|commit|pull|push> <out.json> [message]`。
+    // 用固定测试 token 把 <workspace> 注册进 workspaceRoots，再走与页面消息相同的 ExecuteGitRequest。
     static void RunGitSelfTest(string[] args)
     {
-        string repo = args[1];
         string action = args[2];
         string outPath = args[3];
-        string[] allowed = new string[] { "status", "commit", "pull", "push" };
-        bool allowedAction = false;
-        foreach (string candidate in allowed)
+        string type = "git-" + action;
+        bool allowed = type == "git-inspect" || type == "git-init" || type == "git-commit" || type == "git-pull" || type == "git-push";
+        Dictionary<string, object> reply;
+        if (!allowed)
         {
-            if (action == candidate) allowedAction = true;
-        }
-        string type = allowedAction ? "git-" + action : "git-status";
-        Dictionary<string, object> reply = null;
-        if (!allowedAction)
-        {
-            reply = BuildGitReply("selftest", type, "BAD_REQUEST", null, null);
+            reply = BuildGitReply("selftest", "git-inspect", "BAD_REQUEST", null, null, null);
         }
         else
         {
-            string root;
-            string error;
-            string detail;
-            if (!ResolveGitRepo(repo, out root, out error, out detail))
+            try
             {
-                reply = BuildGitReply("selftest", type, error, detail, null);
+                string root = NormalizeWorkspaceRoot(args[1]);
+                RegisterWorkspaceForTest(GitSelfTestToken, root);
+                string message = type == "git-commit" && args.Length > 4 ? args[4] : null;
+                reply = ExecuteGitRequest("selftest", type, message, root);
             }
-            else
+            catch (Exception)
             {
-                gitRepoRoot = root;
-                string excludeDetail;
-                EnsureGitSidelightExcluded(root, out excludeDetail);
-                Dictionary<string, object> msg = new Dictionary<string, object>();
-                if (action == "commit") msg["message"] = args.Length > 4 ? args[4] : null;
-                reply = ExecuteGitOperation("selftest", type, msg);
+                reply = BuildGitReply("selftest", type, "GIT_FAILED", null, null, null);
             }
         }
         try
@@ -3020,6 +4249,8 @@ static class Program
         Log("state dir kind=" + stateKind);
         recentPath = Path.Combine(stateDir, "recent.json");
         LoadRecent();
+        workspacesPath = Path.Combine(stateDir, "workspaces.json");
+        LoadWorkspaces();
     }
 
     static string ResolveStateDir(out string kind)

@@ -1,3 +1,5 @@
+import type { ReactNode } from 'react'
+
 import { formatStats, type TextStats } from '../lib/wordcount.ts'
 
 type Props = {
@@ -21,6 +23,8 @@ type Props = {
   restoreLabel?: string
   onRestore?: () => void
   onDismissRestore?: () => void
+  /** 右侧、缩放之前的 Git 区域（App 层 Git 控制器驱动的 StatusGit） */
+  git?: ReactNode
 }
 
 /**
@@ -40,6 +44,7 @@ export function StatusBar({
   restoreLabel,
   onRestore,
   onDismissRestore,
+  git,
 }: Props) {
   return (
     <footer className="status-bar">
@@ -92,6 +97,7 @@ export function StatusBar({
         )}
       </span>
       <span className="status-right">
+        {git}
         {pageZoom !== 100 && (
           <button
             type="button"

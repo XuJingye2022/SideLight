@@ -377,13 +377,13 @@ test('issue #2：手动保存 / 保存到工作区 / 宿主保存成功都不再
 test('issue #2：成功反馈改走状态栏——手动保存有短暂「已保存」态，chip 是 role=status', () => {
   const runSave = sliceBetween(appSource, 'const runSave = useCallback(', 'const requestSave = useCallback(')
   assert.ok(
-    runSave.includes('if (await performSaveAs(pending.normalized, pending.withEol)) flashManualSaved()'),
+    /if \(await performSaveAs\(pending\.normalized, pending\.withEol\)\) \{[\s\S]{0,80}?flashManualSaved\(\)/.test(runSave),
     '另存为成功没点亮状态栏',
   )
   assert.ok(runSave.includes('flashManualSaved()'), '手动保存成功没点亮状态栏')
   assert.ok(runSave.includes('const ok = await performCommit(pending.normalized, pending.withEol, sourceMode)'), '手动保存没走 performCommit')
   assert.ok(
-    /const ok = await performCommit\(pending\.normalized, pending\.withEol, sourceMode\)\s*if \(!ok\) return\s*if \(pending\.target === 'switch'\) performSwitch\(\)\s*else \{[\s\S]{0,160}?flashManualSaved\(\)/.test(
+    /const ok = await performCommit\(pending\.normalized, pending\.withEol, sourceMode\)\s*if \(!ok\) \{[\s\S]{0,140}?return\s*\}\s*if \(pending\.target === 'switch'\) performSwitch\(\)\s*else \{[\s\S]{0,160}?flashManualSaved\(\)/.test(
       runSave,
     ),
     '手动保存要先确认写盘成功再亮「已保存」',
@@ -442,7 +442,10 @@ test('issue #2：失败 / 格式损失 / 取消 / 无法确认落点的提示仍
 
   const requestSave = sliceBetween(appSource, 'const requestSave = useCallback(', 'const confirmSave = useCallback(')
   assert.ok(requestSave.includes('if (losses.length > 0 && !saveWarned)'), '保存前的格式损失拦截丢了')
-  assert.ok(requestSave.includes('setPendingConfirm({ normalized, withEol, target: goal, losses, after })'), '格式损失确认框没接上')
+  assert.ok(
+    requestSave.includes('setPendingConfirm({ normalized, withEol, target: goal, losses, after, onAbort })'),
+    '格式损失确认框没接上（含 Git 提交前保存的中止回调）',
+  )
   const autoSave = sliceBetween(appSource, 'const runAutoSave = useCallback(', 'const scheduleAutoSave = useCallback(')
   assert.ok(autoSave.includes('if (losses.length > 0)'), '自动保存的格式损失门丢了')
   assert.ok(autoSave.includes("setAutoSaveState('manual')"), '自动保存遇到损失时没提示「需手动保存」')

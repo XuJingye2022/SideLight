@@ -51,7 +51,12 @@ const StatsDetail = lazy(() =>
   import('./components/StatsDetail.tsx').then((module) => ({ default: module.StatsDetail })),
 )
 import { StatusBar } from './components/StatusBar.tsx'
+import { StatusGit } from './components/StatusGit.tsx'
+import { GitCommitBox, type GitCommitOutcome } from './components/GitCommitBox.tsx'
 import { useDialogFocus } from './components/useDialogFocus.ts'
+import { gitBranchLabel } from './lib/git.ts'
+import { useGitController } from './lib/gitController.ts'
+import { deriveGitUi, type GitUiAction, type GitWorkspaceKind } from './lib/gitState.ts'
 import { errorCopy, messageOf, streamAnnotations, streamChat, type ChatMessage } from './lib/ai.ts'
 import {
   autoVerifyTargets,
@@ -161,6 +166,14 @@ import {
 import { ResolvingImage } from './lib/assetImage.ts'
 import { consumeOpenResult, onExternalOpenFailure } from './lib/externalLink.ts'
 import { getHostTransport, type HostTransport } from './lib/hostBridge.ts'
+import {
+  clearHostWorkspaceSession,
+  hostDirectoryHandle,
+  isHostBackedHandle,
+  loadHostWorkspaceSession,
+  restoreHostWorkspace,
+  saveHostWorkspaceSession,
+} from './lib/hostWorkspace.ts'
 import { loadSession, permissionOf, restorePlan, saveSession } from './lib/session.ts'
 
 declare global {
@@ -311,6 +324,8 @@ type PendingConfirm = {
   losses: Loss[]
   /** 保存成功后执行（例如打开最近项）；取消或失败不执行 */
   after?: () => void
+  /** 保存被取消或失败（Git 提交前的保存用它中止提交） */
+  onAbort?: () => void
 }
 
 /** 宿主文档的解析上限：marked 的行内正则对超长单行会在 8 MB 左右爆栈，这里留余量 */
@@ -673,6 +688,25 @@ export default function App() {
   const [saving, setSaving] = useState(false)
   /** 宿主写回失败/超时的可见原因（带重试与另存为） */
   const [saveError, setSaveError] = useState<string | null>(null)
+  /** 保存成功计数：Git 状态控制器只在保存成功后刷新一次，不随每次按键刷新 */
+  const [saveTick, setSaveTick] = useState(0)
+  /** 状态栏 Git 小提交框；打开时才挂载 GitCommitBox */
+  const [gitCommitOpen, setGitCommitOpen] = useState(false)
+  /** 旧 FSA「重新打开文件夹以启用 Git」提示被手动收起时记下的根句柄（换工作区后重新提示） */
+  const [gitHintDismissedHandle, setGitHintDismissedHandle] = useState<FileSystemDirectoryHandle | null>(null)
+  /** 唯一一套 Git 状态控制器（App 层）：状态栏与 Git 对话框共用，不各自轮询 */
+  const gitController = useGitController({ host, token: workspace?.hostToken ?? null, saveTick })
+  const { refresh: gitRefresh, init: gitInit, commit: gitCommit, pull: gitPull, push: gitPush } = gitController
+  const gitWorkspaceKind: GitWorkspaceKind = workspace ? (workspace.hostToken ? 'host' : 'fsa') : 'none'
+  const gitUi = deriveGitUi({
+    workspace: gitWorkspaceKind,
+    status: gitController.status,
+    busy: gitController.busy,
+    error: gitController.error,
+    unsaved: dirty || saving,
+    saving,
+    checked: gitController.checked,
+  })
   const [frontmatter, setFrontmatter] = useState(initial.frontmatter)
   const [footnotes, setFootnotes] = useState(initial.footnotes)
   const [originalText, setOriginalText] = useState<string | null>(null)
@@ -822,6 +856,8 @@ export default function App() {
   const settingsOpenRef = useRef(false)
   const gitOpenRef = useRef(false)
   gitOpenRef.current = gitOpen
+  /** Git 提交前保存的等待者：现有保存链成功/取消/失败时调用 finishGitSave */
+  const gitSaveWaitRef = useRef<((ok: boolean) => void) | null>(null)
   const railToggleRef = useRef<HTMLButtonElement | null>(null)
   /** 宿主文档模式：onUpdate 不再往 localStorage 写整篇正文（大文件会撑爆配额） */
   const hostModeRef = useRef(false)
@@ -1760,6 +1796,36 @@ export default function App() {
     }
 
     const restoreFromSession = async (hostDocument: boolean) => {
+      // 桌面宿主工作区：localStorage 里只存随机 token；宿主按 token 找回 root，页面不拿路径。
+      // 旧版本留下的 FSA 会话仍在 IndexedDB，宿主恢复失败时继续走下面的原路径。
+      if (host) {
+        const saved = loadHostWorkspaceSession()
+        if (saved) {
+          try {
+            const restored = await restoreHostWorkspace(saved.token, host)
+            if (restored) {
+              const next = await workspaceFromHandle(hostDirectoryHandle(restored, host))
+              if (cancelled) return
+              setWorkspace(next)
+              setSidebarTab('files')
+              if (!saved.path) return
+              const target = flattenFiles(next.root).find((file) => file.path === saved.path)
+              if (!target) {
+                show('上次打开的文件不在了，已恢复文件夹但没有打开正文。')
+                return
+              }
+              const text = await readNode(target)
+              if (cancelled) return
+              loadIntoEditor(text, target.name, target)
+              saveTargetRef.current = target.handle ? { handle: target.handle, name: target.name } : null
+              return
+            }
+            clearHostWorkspaceSession()
+          } catch {
+            // 宿主不可用/超时：保留 token，继续尝试旧的 FSA 会话
+          }
+        }
+      }
       const session = await loadSession()
       if (!session) return
       const permission = await permissionOf(session.handle)
@@ -1843,21 +1909,42 @@ export default function App() {
       let hostFile: WorkspaceFileNode | null = null
       let hostDir: FileSystemDirectoryHandle | null = null
       try {
-        const session = await loadSession()
-        if (session?.kind === 'workspace' && (await permissionOf(session.handle)) === 'granted') {
-          const next = await refreshWorkspace({
-            name: session.name,
-            root: null,
-            rootHandle: session.handle,
-          })
-          if (next && !cancelled) {
-            setWorkspace(next)
-            setSidebarTab('files')
-            const matches = flattenFiles(next.root).filter((file) => file.name === (data.fileName ?? ''))
-            if (matches.length === 1) {
-              hostFile = matches[0]
-              setActiveFile(hostFile)
-              hostDir = await parentDirectory(next, hostFile.path)
+        // 宿主工作区优先：last session 是宿主工作区时按 token 恢复文件夹，再按文件名认当前宿主文档
+        if (host) {
+          const saved = loadHostWorkspaceSession()
+          const restored = saved ? await restoreHostWorkspace(saved.token, host) : null
+          if (restored) {
+            const next = await workspaceFromHandle(hostDirectoryHandle(restored, host))
+            if (next && !cancelled) {
+              setWorkspace(next)
+              setSidebarTab('files')
+              const matches = flattenFiles(next.root).filter((file) => file.name === (data.fileName ?? ''))
+              if (matches.length === 1) {
+                hostFile = matches[0]
+                setActiveFile(hostFile)
+                hostDir = await parentDirectory(next, hostFile.path)
+              }
+            }
+          }
+        }
+        // 旧的 FSA 工作区会话（IndexedDB 句柄）：宿主工作区没恢复出当前文件时继续用原路径
+        if (!hostFile) {
+          const session = await loadSession()
+          if (session?.kind === 'workspace' && (await permissionOf(session.handle)) === 'granted') {
+            const next = await refreshWorkspace({
+              name: session.name,
+              root: null,
+              rootHandle: session.handle,
+            })
+            if (next && !cancelled) {
+              setWorkspace(next)
+              setSidebarTab('files')
+              const matches = flattenFiles(next.root).filter((file) => file.name === (data.fileName ?? ''))
+              if (matches.length === 1) {
+                hostFile = matches[0]
+                setActiveFile(hostFile)
+                hostDir = await parentDirectory(next, hostFile.path)
+              }
             }
           }
         }
@@ -2974,13 +3061,20 @@ export default function App() {
       if (file?.handle) {
         const space = workspaceRef.current
         if (space?.rootHandle) {
-          void saveSession({
-            kind: 'workspace',
-            handle: space.rootHandle,
-            name: space.name,
-            path: file.path,
-          })
+          if (space.hostToken) {
+            // 宿主工作区句柄不能进 IndexedDB（类实例不可结构化克隆）：只存 token + 显示名 + 树内路径
+            saveHostWorkspaceSession({ token: space.hostToken, name: space.name, path: file.path })
+          } else {
+            clearHostWorkspaceSession()
+            void saveSession({
+              kind: 'workspace',
+              handle: space.rootHandle,
+              name: space.name,
+              path: file.path,
+            })
+          }
         } else {
+          clearHostWorkspaceSession()
           void saveSession({ kind: 'file', handle: file.handle, name: file.name })
         }
       }
@@ -3065,6 +3159,9 @@ export default function App() {
         setWorkspace(next)
         setSidebarTab('files')
         setNotice(null)
+        // 新开的宿主工作区立刻记住 token（path 先留空，打开文件后再写路径）；FSA 工作区清掉旧宿主会话
+        if (next.hostToken) saveHostWorkspaceSession({ token: next.hostToken, name: next.name, path: '' })
+        else clearHostWorkspaceSession()
         // 换工作区：旧回收站里的凭据不再可信（第 84 轮 B-142）
         setRestoreEntry((current) => nextRestoreEntry(current, { type: 'workspace-changed' }))
       }
@@ -3322,7 +3419,8 @@ export default function App() {
       timer = setTimeout(fire, delay)
     }
     const onVisibleOrFocus = () => schedule(0)
-    const Ctor = observerCtor(window)
+    // 宿主适配器不是真 FSA 句柄：FileSystemObserver 观察不了它，直接走 2.5 s 轮询
+    const Ctor = isHostBackedHandle(root) ? null : observerCtor(window)
     if (Ctor) {
       try {
         observer = new Ctor(() => schedule(OBSERVER_DEBOUNCE_MS))
@@ -3807,6 +3905,8 @@ export default function App() {
       }
       setDraftRestored(false)
       setDirty(false)
+      // 保存成功：让 Git 状态控制器刷新一次（不随按键刷新）
+      setSaveTick((value) => value + 1)
       // 另存为之后有了新落点，只读横幅可以撤掉
       setReadOnly(false)
       // 另存为成功：告诉宿主忘掉 argv 路径，之后 Ctrl+S 走句柄/另存为
@@ -4098,7 +4198,12 @@ export default function App() {
         return
       }
       if (pending.target === 'saveAs') {
-        if (await performSaveAs(pending.normalized, pending.withEol)) flashManualSaved()
+        if (await performSaveAs(pending.normalized, pending.withEol)) {
+          flashManualSaved()
+          pending.after?.()
+        } else {
+          pending.onAbort?.()
+        }
         return
       }
       if (pending.target === 'switch' && hostDoc?.ready && hostDoc.writable) {
@@ -4108,7 +4213,10 @@ export default function App() {
         return
       }
       const ok = await performCommit(pending.normalized, pending.withEol, sourceMode)
-      if (!ok) return
+      if (!ok) {
+        pending.onAbort?.()
+        return
+      }
       if (pending.target === 'switch') performSwitch()
       else {
         // 成功只在状态栏反馈；底部 toast 只留给失败、取消与无法确认落点
@@ -4121,45 +4229,46 @@ export default function App() {
 
   /** 保存路径的统一入口（导出不写盘，走同一判据但只提示）：先过差异门，确认后才真正写 */
   const requestSave = useCallback(
-    (target: SaveTarget, after?: () => void) => {
-      if (!editor) return
+    (target: SaveTarget, after?: () => void, onAbort?: () => void): boolean => {
+      if (!editor) return false
       // 源码框组合输入中按 Ctrl+S：sourceText 里还是未提交的拼音，不能写进盘（第 69 轮 B-149 第二出口）
       if (sourceMode && sourceComposingRef.current) {
         show('先完成候选字，再保存。')
-        return
+        return false
       }
       cancelAutoSaveRef.current()
       let goal = target
-      if (goal === 'host' && (hostDoc === null || !hostDoc.ready)) return
+      if (goal === 'host' && (hostDoc === null || !hostDoc.ready)) return false
       if (goal === 'host' && hostDoc && !hostDoc.writable) goal = 'saveAs'
       if (goal === 'host' && !dirty) {
         setNotice({ text: '没有改动，未写入。', kind: 'info', ttl: 1500 })
-        return
+        return false
       }
       // 普通文件保存也一样：没有改动就不写盘（第 51 轮 F1）。判据读同步的 dirtyRef，
       // 不读可能晚一拍的状态。落点未知的新文档不拦——空文档否则连文件都建不出来。
       // 「另存为」永远不走这条门：不动字也可能只是想复制一份到别处。
       if (goal === 'file' && !dirtyRef.current && (saveTargetRef.current || fileRef.current?.handle)) {
         setNotice({ text: '没有改动，未写入。', kind: 'info', ttl: 1500 })
-        return
+        return false
       }
       if (goal === 'switch' && after) {
         // 脏文档点最近项：走统一的「保存并切换」确认，after 只挂在这条新目标上
         setPendingSwitch({ text: '', name: '最近打开', file: null, after })
-        return
+        return true
       }
       if (goal === 'switch' && !dirty) {
         performSwitch()
-        return
+        return true
       }
 
       const { normalized, withEol } = prepareSave()
       const losses = originalText !== null ? activeLosses(originalText, normalized, baselineLossesRef.current) : []
       if (losses.length > 0 && !saveWarned) {
-        setPendingConfirm({ normalized, withEol, target: goal, losses, after })
-        return
+        setPendingConfirm({ normalized, withEol, target: goal, losses, after, onAbort })
+        return true
       }
-      void runSave({ normalized, withEol, target: goal, losses: [], after })
+      void runSave({ normalized, withEol, target: goal, losses: [], after, onAbort })
+      return true
     },
     [editor, hostDoc, dirty, originalText, saveWarned, prepareSave, runSave, performSwitch, sourceMode, show],
   )
@@ -4174,7 +4283,115 @@ export default function App() {
   }, [pendingConfirm, runSave])
 
   /** 取消：不写任何字节，也不动 dirty */
-  const cancelConfirm = useCallback(() => setPendingConfirm(null), [])
+  const cancelConfirm = useCallback(() => {
+    const pending = pendingConfirm
+    setPendingConfirm(null)
+    pending?.onAbort?.()
+  }, [pendingConfirm])
+
+  const finishGitSave = useCallback((ok: boolean) => {
+    const resolve = gitSaveWaitRef.current
+    gitSaveWaitRef.current = null
+    resolve?.(ok)
+  }, [])
+
+  /**
+   * Git 提交前保存：走现有保存链（含结构损失确认、另存为），成功返回 true；取消/失败返回 false（不提交）。
+   * 宿主单文件文档走宿主写回并等落盘；工作区文档走 performCommit 链，由 after / onAbort 回报结果。
+   */
+  const saveForGitCommit = useCallback(async (): Promise<boolean> => {
+    if (savingRef.current || pendingIdsRef.current.size > 0) await waitForHostSave()
+    if (performingCommitRef.current) await waitForCommit()
+    if (performingCommitRef.current) {
+      setNotice({ text: '正在保存，请稍候再提交。', kind: 'info' })
+      return false
+    }
+    if (!dirtyRef.current) return true
+    if (hostDoc?.ready && hostDoc.writable) {
+      if (sourceMode && sourceComposingRef.current) {
+        setNotice({ text: '先完成候选字，再保存。', kind: 'info' })
+        return false
+      }
+      const { normalized } = prepareSave()
+      sendHostSaveRef.current(normalized, 'manual')
+      await waitForHostSave()
+      return !dirtyRef.current
+    }
+    return await new Promise<boolean>((resolve) => {
+      gitSaveWaitRef.current = resolve
+      const started = requestSave('file', () => finishGitSave(true), () => finishGitSave(false))
+      if (!started && gitSaveWaitRef.current === resolve) finishGitSave(!dirtyRef.current)
+    })
+  }, [finishGitSave, hostDoc, prepareSave, requestSave, sourceMode, waitForCommit, waitForHostSave])
+
+  /** 提交入口（状态栏小提交框与 Git 对话框共用）：先保存成功，再提交；保存取消/失败不提交。 */
+  const gitCommitWithSave = useCallback(
+    async (message: string): Promise<GitCommitOutcome> => {
+      const saved = await saveForGitCommit()
+      if (!saved) return { ok: false, error: '当前文档没有保存成功，已取消提交。' }
+      const ok = await gitCommit(message)
+      return ok ? { ok: true } : { ok: false }
+    },
+    [gitCommit, saveForGitCommit],
+  )
+
+  const submitGitCommit = useCallback(
+    async (message: string): Promise<GitCommitOutcome> => {
+      const outcome = await gitCommitWithSave(message)
+      if (outcome.ok) setGitCommitOpen(false)
+      return outcome
+    },
+    [gitCommitWithSave],
+  )
+
+  /** 状态栏主按钮与 Git 对话框「重试」共用同一个动作分派。 */
+  const handleGitAction = useCallback(
+    (action: GitUiAction) => {
+      switch (action) {
+        case 'install':
+        case 'view':
+          setGitCommitOpen(false)
+          setGitOpen(true)
+          break
+        case 'init':
+          void gitInit()
+          break
+        case 'commit':
+        case 'save-and-commit':
+          setGitCommitOpen(true)
+          break
+        case 'push':
+        case 'publish':
+          void gitPush()
+          break
+        case 'pull':
+          void gitPull()
+          break
+        case 'refresh':
+          void gitRefresh()
+          break
+        case 'retry': {
+          const retry = gitUi.retry ?? 'inspect'
+          if (retry === 'init') void gitInit()
+          else if (retry === 'commit') setGitCommitOpen(true)
+          else if (retry === 'pull') void gitPull()
+          else if (retry === 'push') void gitPush()
+          else void gitRefresh()
+          break
+        }
+        case 'reopen':
+          void openFolder()
+          break
+      }
+    },
+    [gitInit, gitPull, gitPush, gitRefresh, gitUi.retry, openFolder],
+  )
+
+  const gitTokenForUi = workspace?.hostToken ?? null
+  // 换工作区时收起旧的小提交框；新工作区的状态从空开始，由控制器按新 token 重新检查。
+  useEffect(() => {
+    setGitCommitOpen(false)
+  }, [gitTokenForUi])
 
   /* ---------- 最近打开（T1/T2） ---------- */
 
@@ -4780,6 +4997,7 @@ export default function App() {
       baselineLossesRef.current = []
       setRisks([])
       setDirty(false)
+      setSaveTick((value) => value + 1)
       setSaving(false)
       savingRef.current = false
       setSaveError(null)
@@ -5032,7 +5250,7 @@ export default function App() {
           return
         }
         if (pendingConfirm !== null) {
-          setPendingConfirm(null)
+          cancelConfirm()
           return
         }
         if (sourceConfirm !== null) {
@@ -5264,6 +5482,7 @@ export default function App() {
     closeQuickOpen,
     pendingConfirm,
     pendingSwitch,
+    cancelConfirm,
     menuOpen,
     cancelSwitch,
     settings.fontSize,
@@ -6044,7 +6263,10 @@ export default function App() {
           onSaveAs={() => saveAsCopyRef.current()}
           onOpenFile={() => void openSingleFile()}
           onOpenFolder={() => void openFolder()}
-          onGit={() => setGitOpen(true)}
+          onGit={() => {
+            setGitCommitOpen(false)
+            setGitOpen(true)
+          }}
           onFind={() => setFindOpen(true)}
           onExport={(kind) => (kind === 'print' ? window.print() : exportAs(kind))}
           view={{ diff: diffActive, focus: focusMode, typewriter: typewriterMode, source: sourceMode, preview: previewMode }}
@@ -6758,7 +6980,32 @@ export default function App() {
         restoreLabel={restoreLabel(restoreEntry)}
         onRestore={() => void restoreDeleted()}
         onDismissRestore={() => setRestoreEntry((current) => nextRestoreEntry(current, { type: 'dismissed' }))}
+        git={
+          <StatusGit
+            ui={gitUi}
+            hintDismissed={Boolean(workspace?.rootHandle && gitHintDismissedHandle === workspace.rootHandle)}
+            onAction={handleGitAction}
+            onOpenDialog={() => {
+              setGitCommitOpen(false)
+              setGitOpen(true)
+            }}
+            onDismissHint={() => {
+              if (workspace?.rootHandle) setGitHintDismissedHandle(workspace.rootHandle)
+            }}
+          />
+        }
       />
+
+      {gitCommitOpen && gitWorkspaceKind === 'host' && (
+        <GitCommitBox
+          branchLabel={gitController.status?.isRepo ? gitBranchLabel(gitController.status) : '当前分支'}
+          changed={gitController.status?.files.length ?? 0}
+          needsSave={dirty || saving}
+          error={gitController.error?.action === 'commit' ? gitController.error.message : null}
+          onCancel={() => setGitCommitOpen(false)}
+          onSubmit={submitGitCommit}
+        />
+      )}
 
       {/* 面板必须是 footer 的兄弟节点：8 个脚本用 .status-bar 整栏文本抓字数 */}
       {statsDetail !== null && (
@@ -7036,7 +7283,24 @@ export default function App() {
             </div>
           }
         >
-          <GitDialog open onClose={() => setGitOpen(false)} hasUnsavedChanges={dirty || saving} />
+          <GitDialog
+            open
+            onClose={() => setGitOpen(false)}
+            workspace={gitWorkspaceKind}
+            workspaceName={workspace?.name ?? null}
+            ui={gitUi}
+            status={gitController.status}
+            error={gitController.error}
+            notice={gitController.notice}
+            hasUnsavedChanges={dirty || saving}
+            busy={gitController.busy}
+            onRefresh={gitRefresh}
+            onInit={gitInit}
+            onPull={gitPull}
+            onPush={gitPush}
+            onRetry={() => handleGitAction('retry')}
+            onCommit={gitCommitWithSave}
+          />
         </Suspense>
       )}
     </div>
