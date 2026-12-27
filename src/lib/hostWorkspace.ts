@@ -30,6 +30,10 @@ export const HOST_WORKSPACE_SESSION_KEY = 'sidelight.hostWorkspace.v1'
 
 export type HostWorkspaceInfo = { token: string; name: string }
 export type HostWorkspaceSession = { token: string; name: string; path: string }
+/** `workspace-restore-last` 的页面侧结果：last 记录在宿主，不依赖 localStorage 或最近 8 个 token。 */
+export type RestoreLastHostWorkspaceResult =
+  | ({ ok: true } & HostWorkspaceSession)
+  | { ok: false; reason: 'none' | 'gone' | 'unavailable' | 'failed' }
 export type HostEntryKind = 'file' | 'directory'
 
 const HOST_UNAVAILABLE = '桌面宿主才能使用这个文件夹。'
@@ -134,6 +138,7 @@ const HOST_ERRORS: Record<string, { name: string; message: string }> = {
   IO: { name: 'InvalidStateError', message: '文件操作失败。' },
   BAD_TOKEN: { name: 'NotFoundError', message: '这个文件夹已经不可用，请重新打开。' },
   WORKSPACE_GONE: { name: 'NotFoundError', message: '这个文件夹已经不存在，请重新打开。' },
+  NO_LAST_WORKSPACE: { name: 'NotFoundError', message: '没有上次的工作区记录。' },
   BUSY: { name: 'InvalidStateError', message: '上一个文件夹选择还没有结束，请稍候。' },
   BAD_REQUEST: { name: 'InvalidStateError', message: '请求无效。' },
   BAD_RESPONSE: { name: 'InvalidStateError', message: '宿主返回了无法识别的结果。' },
@@ -141,10 +146,28 @@ const HOST_ERRORS: Record<string, { name: string; message: string }> = {
 
 /** 把宿主错误码翻成现有代码认识的 DOMException/TypeError（不把任何宿主路径带出来）。 */
 export function hostError(code: string, message?: string): Error {
-  if (code === 'INVALID_PATH') return new TypeError(message || INVALID_PATH_MESSAGE)
-  const mapped = HOST_ERRORS[code]
-  if (mapped) return new DOMException(mapped.message, mapped.name)
-  return new DOMException('宿主报告了未知错误。', 'InvalidStateError')
+  let error: Error
+  if (code === 'INVALID_PATH') error = new TypeError(message || INVALID_PATH_MESSAGE)
+  else {
+    const mapped = HOST_ERRORS[code]
+    error = mapped
+      ? new DOMException(mapped.message, mapped.name)
+      : new DOMException('宿主报告了未知错误。', 'InvalidStateError')
+  }
+  // 保留原始错误码：调用方仍按 name 分支，restoreLastHostWorkspace 还要分清「无记录 / 目录不在 / 其他失败」。
+  try {
+    ;(error as Error & { hostCode?: string }).hostCode = code
+  } catch {
+    // 极少数环境冻结 Error 对象：不影响按 name/message 的既有处理
+  }
+  return error
+}
+
+/** 取 hostError 留下的原始宿主错误码；不是宿主错误返回 null。 */
+function hostErrorCode(error: unknown): string | null {
+  if (!error || typeof error !== 'object') return null
+  const code = (error as { hostCode?: unknown }).hostCode
+  return typeof code === 'string' ? code : null
 }
 
 /* ------------------------------------------------------------------ */
@@ -284,6 +307,50 @@ export async function restoreHostWorkspace(
     return info && info.token === token ? info : null
   } catch {
     return null
+  }
+}
+
+/**
+ * 恢复宿主记住的上次工作区（不需要页面 token）：`workspace-restore-last`。
+ * `none` = 没有记录；`gone` = 目录已被移走/删除（宿主已清失效 last）；`failed` = 超时/坏回包等；
+ * `unavailable` = 当前不是桌面宿主。绝不抛错，调用方据此退回 localStorage token / FSA 会话并给中文提示。
+ */
+export async function restoreLastHostWorkspace(
+  transport: HostTransport | null = getHostTransport(),
+): Promise<RestoreLastHostWorkspaceResult> {
+  if (!transport) return { ok: false, reason: 'unavailable' }
+  try {
+    const reply = await hostWorkspaceClient(transport).request('workspace-restore-last', {})
+    const rawToken = typeof reply.token === 'string' ? reply.token : ''
+    if (rawToken.length < 16 || rawToken.length > 128) return { ok: false, reason: 'failed' }
+    const info = readWorkspaceInfo(reply)
+    if (!info) return { ok: false, reason: 'failed' }
+    const rawPath = typeof reply.path === 'string' ? reply.path : ''
+    return { ok: true, token: info.token, name: info.name, path: isValidHostRelativePath(rawPath) ? rawPath : '' }
+  } catch (error) {
+    const code = hostErrorCode(error)
+    if (code === 'NO_LAST_WORKSPACE') return { ok: false, reason: 'none' }
+    if (code === 'WORKSPACE_GONE') return { ok: false, reason: 'gone' }
+    return { ok: false, reason: 'failed' }
+  }
+}
+
+/**
+ * 更新宿主 last 的当前文件路径：`workspace-touch` 只带 token 与树内相对路径（空 = 工作区根）。
+ * 页面先校验路径语法，非法路径不发请求；任何失败都吞掉返回 false（记录更新不能打断编辑/保存）。
+ */
+export async function touchHostWorkspace(
+  transport: HostTransport | null = getHostTransport(),
+  token: string,
+  path: string,
+): Promise<boolean> {
+  if (!transport || typeof token !== 'string' || token.length < 16 || token.length > 128) return false
+  if (!isValidHostRelativePath(path)) return false
+  try {
+    await hostWorkspaceClient(transport).request('workspace-touch', { token, path })
+    return true
+  } catch {
+    return false
   }
 }
 

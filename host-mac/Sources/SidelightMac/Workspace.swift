@@ -19,9 +19,16 @@ struct MacWorkspaceSavedEntry: Codable {
     var path: String
 }
 
+struct MacWorkspaceSavedLast: Codable {
+    var root: String
+    var token: String
+    var path: String
+}
+
 struct MacWorkspaceSavedFile: Codable {
     var v: Int
     var items: [MacWorkspaceSavedEntry]
+    var last: MacWorkspaceSavedLast?
 }
 
 final class MacWorkspaceStore {
@@ -30,6 +37,7 @@ final class MacWorkspaceStore {
     private let lock = NSRecursiveLock()
     private var roots: [String: String] = [:]
     private var order: [String] = []
+    private var last: MacWorkspaceSavedLast?
     private var stateDir: String?
 
     private init() {
@@ -74,6 +82,16 @@ final class MacWorkspaceStore {
             roots[item.token] = item.path
             order.append(item.token)
         }
+        // last 独立于最近 8 个 token 的淘汰；坏掉的 last 只忽略它自己。
+        if let savedLast = saved.last,
+           MacWorkspaceStore.isValidToken(savedLast.token),
+           !savedLast.root.isEmpty, savedLast.root.hasPrefix("/") {
+            var path = savedLast.path
+            if MacWorkspace.validateRelative(path, allowRoot: true) != nil { path = "" }
+            let record = MacWorkspaceSavedLast(root: savedLast.root, token: savedLast.token, path: path)
+            last = record
+            roots[record.token] = record.root
+        }
     }
 
     private func persist() {
@@ -83,7 +101,7 @@ final class MacWorkspaceStore {
             guard let path = roots[token] else { continue }
             items.append(MacWorkspaceSavedEntry(token: token, path: path))
         }
-        guard let data = try? JSONEncoder().encode(MacWorkspaceSavedFile(v: 1, items: items)) else { return }
+        guard let data = try? JSONEncoder().encode(MacWorkspaceSavedFile(v: 1, items: items, last: last)) else { return }
         try? data.write(to: URL(fileURLWithPath: file), options: .atomic)
     }
 
@@ -110,15 +128,27 @@ final class MacWorkspaceStore {
         lock.lock()
         defer { lock.unlock() }
         let token = MacWorkspaceStore.newToken()
+        rememberLocked(token: token, root: root)
+        last = MacWorkspaceSavedLast(root: root, token: token, path: "")
+        persist()
+        return token
+    }
+
+    // 记最近 8 个 token；last token 不参与淘汰，并始终保留在 roots 里以便恢复。
+    private func rememberLocked(token: String, root: String) {
         roots[token] = root
         order.removeAll { $0 == token }
         order.insert(token, at: 0)
         while order.count > MacWorkspaceLimit.maxRemembered {
-            let drop = order.removeLast()
-            roots.removeValue(forKey: drop)
+            var dropIndex = order.count - 1
+            while dropIndex >= 0, order[dropIndex] == last?.token { dropIndex -= 1 }
+            if dropIndex < 0 { break }
+            let drop = order.remove(at: dropIndex)
+            if drop != last?.token { roots.removeValue(forKey: drop) }
         }
-        persist()
-        return token
+        if let pinned = last, roots[pinned.token] == nil {
+            roots[pinned.token] = pinned.root
+        }
     }
 
     func root(for token: String?) -> String? {
@@ -126,6 +156,38 @@ final class MacWorkspaceStore {
         defer { lock.unlock() }
         guard let token = token, MacWorkspaceStore.isValidToken(token) else { return nil }
         return roots[token]
+    }
+
+    func snapshotLast() -> MacWorkspaceSavedLast? {
+        lock.lock()
+        defer { lock.unlock() }
+        return last
+    }
+
+    func clearLast() {
+        lock.lock()
+        defer { lock.unlock() }
+        last = nil
+        persist()
+    }
+
+    // restore-last 成功后把 last token 放回最近表（已在表里也移到最前），不改 last。
+    func reinstateLast() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let record = last else { return }
+        rememberLocked(token: record.token, root: record.root)
+    }
+
+    @discardableResult
+    func touch(token: String, root: String, path: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard MacWorkspaceStore.isValidToken(token) else { return false }
+        rememberLocked(token: token, root: root)
+        last = MacWorkspaceSavedLast(root: root, token: token, path: path)
+        persist()
+        return true
     }
 }
 
@@ -216,6 +278,7 @@ enum MacWorkspace {
     // 入口：AppDelegate 收到 workspace-* 消息后在主线程调用；返回完整回包（AppDelegate.send）。
     static func handle(type: String, id: String, body: [String: Any]) -> [String: Any] {
         if type == "workspace-open" { return handleOpen(type: type, id: id) }
+        if type == "workspace-restore-last" { return handleRestoreLast(type: type, id: id) }
         guard let token = body["token"] as? String, let root = MacWorkspaceStore.shared.root(for: token) else {
             return reply(type: type, id: id, error: "BAD_TOKEN")
         }
@@ -226,6 +289,7 @@ enum MacWorkspace {
                 return reply(type: type, id: id, error: "WORKSPACE_GONE")
             }
             return reply(type: type, id: id, error: nil, extra: ["token": token, "name": displayName(root)])
+        case "workspace-touch": return touch(type: type, id: id, root: root, token: token, body: body)
         case "workspace-list": return list(type: type, id: id, root: root, body: body)
         case "workspace-read": return read(type: type, id: id, root: root, body: body)
         case "workspace-write": return write(type: type, id: id, root: root, body: body)
@@ -236,6 +300,34 @@ enum MacWorkspace {
         case "workspace-same": return same(type: type, id: id, root: root, body: body)
         default: return reply(type: type, id: id, error: "BAD_REQUEST")
         }
+    }
+
+    // workspace-restore-last：不需要 token。目录不在时清失效 last（先落盘再回包）；正文由页面保留。
+    private static func handleRestoreLast(type: String, id: String) -> [String: Any] {
+        guard let record = MacWorkspaceStore.shared.snapshotLast() else {
+            return reply(type: type, id: id, error: "NO_LAST_WORKSPACE")
+        }
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: record.root, isDirectory: &isDir), isDir.boolValue else {
+            MacWorkspaceStore.shared.clearLast()
+            return reply(type: type, id: id, error: "WORKSPACE_GONE")
+        }
+        MacWorkspaceStore.shared.reinstateLast()
+        return reply(type: type, id: id, error: nil, extra: [
+            "token": record.token,
+            "name": displayName(record.root),
+            "path": record.path,
+        ])
+    }
+
+    // workspace-touch：token/root 由 handle 校验；path 必须是工作区内相对路径（空允许）。
+    private static func touch(type: String, id: String, root: String, token: String, body: [String: Any]) -> [String: Any] {
+        guard let rel = body["path"] as? String else { return reply(type: type, id: id, error: "BAD_REQUEST") }
+        if let bad = validateRelative(rel, allowRoot: true) { return reply(type: type, id: id, error: bad) }
+        let resolved = resolve(root: root, rel: rel, allowRoot: true)
+        guard resolved.path != nil else { return reply(type: type, id: id, error: resolved.error ?? "INVALID_PATH") }
+        MacWorkspaceStore.shared.touch(token: token, root: root, path: rel)
+        return reply(type: type, id: id, error: nil)
     }
 
     private static func handleOpen(type: String, id: String) -> [String: Any] {

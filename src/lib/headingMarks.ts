@@ -4,22 +4,24 @@ import { Plugin, PluginKey, type Transaction } from '@tiptap/pm/state'
 import { Decoration, DecorationSet } from '@tiptap/pm/view'
 
 import {
-  DEFAULT_HEADING_TEMPLATE,
+  DEFAULT_HEADING_TEMPLATES,
   collectHeadingEntries,
-  normalizeHeadingTemplate,
+  normalizeHeadingNumberTemplates,
   numberHeadings,
   type HeadingEntry,
+  type HeadingTemplateSource,
 } from './headingNumbers.ts'
 
 /**
  * issue #4：编辑视图里的标题级别标记（H1–H6）与可选自动编号。
  *
  * 两种文档装饰，都是纯视图层，不改 schema、不改节点属性、不进 Markdown 序列化：
- * - `Decoration.node(from, to, { class: 'sl-heading-leveled' })`：给标题挂类，CSS 留出左侧缩进槽并
- *   相对定位；级别隐藏（窄窗 / 打印）时同一个类被 CSS 改回不占位。
+ * - `Decoration.node(from, to, { class: 'sl-heading-leveled' })`：给标题挂类（position: relative 作为
+ *   药丸的定位参照）。**不给标题加 padding、不占文档流**：行内编号与标题文字都从正文列同一条左边缘开始。
  * - `Decoration.widget(from + 1, …, { side: -1 })`：标题内容开头的一枚 `contenteditable=false`、
  *   `aria-hidden=true`、`user-select:none` 的装饰 DOM。里面两个 span：`.sl-heading-level`（H1–H6，
- *   绝对定位在缩进槽里）与 `.sl-hnumber`（编号，行内排在标题文字前，看起来像标题前缀）。
+ *   绝对定位在标题块左侧的页边空白里：right: calc(100% + gap)，是否可见由 App 实测页边空间后挂的
+ *   `.sl-heading-gutter` 类决定）与 `.sl-hnumber`（编号，行内排在标题文字前，看起来像标题前缀）。
  *   它不在文档里、不进 getText/getHTML/getMarkdown，复制时 ProseMirror 按文档切片序列化也不会带上。
  *
  * 性能：逐键不全量重建。只有「改到标题边界 / 插入片段里有块级节点 / 新范围里出现标题」
@@ -32,8 +34,8 @@ export type HeadingMarksOptions = {
   showLevels: boolean
   /** 显示自动编号 */
   numbering: boolean
-  /** 编号模板（非法值在 normalizeHeadingTemplate 里回退默认） */
-  template: string
+  /** 六级编号模板（H1…H6 各一条；空串 = 该级不显示编号，非法值逐级回退该级默认） */
+  templates: readonly string[]
 }
 
 export type HeadingMarksState = {
@@ -50,9 +52,9 @@ export type HeadingMarksState = {
 
 export const headingMarksKey = new PluginKey<HeadingMarksState>('sidelightHeadingMarks')
 
-/** 设置指纹：模板先归一，非法模板与显式写默认模板视为同一份设置，不触发多余重建 */
+/** 设置指纹：六级模板先逐级归一，非法模板与显式写默认模板视为同一份设置，不触发多余重建 */
 export function headingOptionsSignature(options: HeadingMarksOptions): string {
-  return `${options.showLevels ? 1 : 0}|${options.numbering ? 1 : 0}|${normalizeHeadingTemplate(options.template)}`
+  return `${options.showLevels ? 1 : 0}|${options.numbering ? 1 : 0}|${normalizeHeadingNumberTemplates(options.templates).join('\u001f')}`
 }
 
 /** 装饰 DOM：只在视图挂载时由 ProseMirror 调 toDOM 创建（Node 单测不碰 document） */
@@ -90,10 +92,10 @@ export function buildHeadingMarks(
 ): HeadingMarksState {
   const showLevels = Boolean(options.showLevels)
   const numbering = Boolean(options.numbering)
-  const template = normalizeHeadingTemplate(options.template)
+  const templates = normalizeHeadingNumberTemplates(options.templates)
   const signature = headingOptionsSignature(options)
   const headings = collectHeadingEntries(doc)
-  const numbers = numbering ? numberHeadings(headings.map((heading) => heading.level), template) : []
+  const numbers = numbering ? numberHeadings(headings.map((heading) => heading.level), templates) : []
   const decorations: Decoration[] = []
   headings.forEach((heading, index) => {
     const number = numbering ? numbers[index] ?? '' : ''
@@ -262,30 +264,34 @@ export type HeadingNumberWritePlan = {
   writes: HeadingNumberWrite[]
   /** 已有编号或算不出编号而跳过的标题数 */
   skipped: number
+  /** 其中因为「当前级别模板留空 / 算不出编号」而跳过的标题数（用于区分提示文案） */
+  noNumber: number
   /** 文档里的标题总数 */
   total: number
 }
 
 /**
  * 显式「把标题编号写入正文」的执行计划（纯函数）：
- * 按当前模板算出每个标题的编号；标题文字已经以「编号 + 空格」开头（或整段就是编号）的跳过，
+ * 按当前六级模板算出每个标题的编号；标题文字已经以「编号 + 空格」开头（或整段就是编号）的跳过，
  * 所以连续执行两次不会重复叠加。调用方在同一个事务里从后往前插入 writes。
  */
 export function planHeadingNumberWrites(
   doc: ProseMirrorNode,
-  template: string = DEFAULT_HEADING_TEMPLATE,
+  templates: HeadingTemplateSource = DEFAULT_HEADING_TEMPLATES,
 ): HeadingNumberWritePlan {
   const entries = collectHeadingEntries(doc)
   const numbers = numberHeadings(
     entries.map((entry) => entry.level),
-    template,
+    templates,
   )
   const writes: HeadingNumberWrite[] = []
   let skipped = 0
+  let noNumber = 0
   entries.forEach((entry, index) => {
     const number = numbers[index] ?? ''
     if (number.length === 0) {
       skipped += 1
+      noNumber += 1
       return
     }
     const text = doc.nodeAt(entry.from)?.textContent ?? ''
@@ -302,5 +308,5 @@ export function planHeadingNumberWrites(
       to: entry.to,
     })
   })
-  return { writes, skipped, total: entries.length }
+  return { writes, skipped, noNumber, total: entries.length }
 }

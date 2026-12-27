@@ -106,7 +106,8 @@ import { SidelightBlockMath, SidelightInlineMath, enterMathEdit } from './lib/ma
 import { SidelightCodeBlock } from './lib/codeBlockLang.ts'
 import { hasTocSource } from './lib/toc.ts'
 import { createHeadingMarks, headingMarksKey, planHeadingNumberWrites } from './lib/headingMarks.ts'
-import { normalizeHeadingTemplate } from './lib/headingNumbers.ts'
+import { normalizeHeadingNumberTemplates } from './lib/headingNumbers.ts'
+import { headingGutterFits } from './lib/headingGutter.ts'
 import { findAll, type Match } from './lib/find.ts'
 import { replaceNoticeText } from './lib/findBarState.ts'
 import type { SearchHit } from './lib/globalSearch.ts'
@@ -169,10 +170,13 @@ import { getHostTransport, type HostTransport } from './lib/hostBridge.ts'
 import {
   clearHostWorkspaceSession,
   hostDirectoryHandle,
+  hostTokenOf,
   isHostBackedHandle,
   loadHostWorkspaceSession,
+  restoreLastHostWorkspace,
   restoreHostWorkspace,
   saveHostWorkspaceSession,
+  touchHostWorkspace,
 } from './lib/hostWorkspace.ts'
 import { loadSession, permissionOf, restorePlan, saveSession } from './lib/session.ts'
 
@@ -1219,9 +1223,11 @@ export default function App() {
   const headingOptionsRef = useRef({
     showLevels: settings.showHeadingLevels,
     numbering: settings.headingNumbering,
-    template: settings.headingNumberTemplate,
+    templates: settings.headingNumberTemplates,
   })
   const headingMarksExtension = useMemo(() => createHeadingMarks(() => headingOptionsRef.current), [])
+  /** 标题级别药丸是否放在标题块左侧的页边（实测空间够 + 宽屏 + 非打印才显示；见下面的测量 effect） */
+  const [headingGutter, setHeadingGutter] = useState(false)
 
   // 快捷行内语法（第 55 轮 B-101）同理：三个 mark 常驻 schema，开关只改解析与输入规则，不重建编辑器。
   // 已经打开的文档不重排；下一次解析（打开/拖入文档）或下一次手打（第 84 轮 B-214）才按当前开关决定认不认 `==a==`。
@@ -1528,13 +1534,74 @@ export default function App() {
     headingOptionsRef.current = {
       showLevels: settings.showHeadingLevels,
       numbering: settings.headingNumbering,
-      template: settings.headingNumberTemplate,
+      templates: settings.headingNumberTemplates,
     }
     if (!editor || editor.isDestroyed) return
     editor.view.dispatch(
       editor.state.tr.setMeta(headingMarksKey, { refresh: true }).setMeta('addToHistory', false),
     )
-  }, [editor, settings.showHeadingLevels, settings.headingNumbering, settings.headingNumberTemplate])
+  }, [editor, settings.showHeadingLevels, settings.headingNumbering, settings.headingNumberTemplates])
+
+  // 0.35.0 反馈①：标题级别药丸放在标题块左侧的页边空白（绝对定位），按实测的左侧可用空间决定显隐。
+  // 可用空间 = 正文列左缘 − 编辑区可视左缘（main.doc-scroll），除以 html 上的 --page-zoom 抵消 #root 的整页 zoom，
+  // 再与 headingGutterFits 的需求（药丸宽 2.15rem + gap 6px + 余量 2px）比较；只在布尔翻转时 setState。
+  // ResizeObserver 盯 scroller（侧栏拖动 / 窗口 / 缩放改宽）、layout、column 与 margin-rail（右栏拖动改宽）；
+  // 右栏在列已到顶宽时只让列平移、列自身尺寸不变，所以还要用 MutationObserver 盯 layout 的 style/class 变化
+  // （MarginRail 拖拽期间只写 layout.style 的 --rail-width）。药丸是绝对定位，显隐不改变列宽，不会反馈循环。
+  useEffect(() => {
+    const layout = layoutRef.current
+    const scroller = scrollRef.current
+    if (!layout || !scroller) return
+    const measure = () => {
+      const column = layout.querySelector<HTMLElement>('.doc-column')
+      if (!column) return
+      const scrollerRect = scroller.getBoundingClientRect()
+      const columnRect = column.getBoundingClientRect()
+      // 整页缩放在 #root 上（--page-zoom），rect 是缩放后的视口像素；除回去换成布局 CSS px 再和 rem 药丸宽比
+      const zoomValue = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--page-zoom'))
+      const zoom = Number.isFinite(zoomValue) && zoomValue > 0 ? zoomValue : 1
+      const available = (columnRect.left - scrollerRect.left) / zoom
+      const rootFont = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16
+      const next = headingGutterFits(available, window.innerWidth, rootFont)
+      setHeadingGutter((previous) => (previous === next ? previous : next))
+    }
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(scroller)
+    observer.observe(layout)
+    const column = layout.querySelector<HTMLElement>('.doc-column')
+    if (column) observer.observe(column)
+    let rail: HTMLElement | null = null
+    const attachRail = () => {
+      const nextRail = layout.querySelector<HTMLElement>('.margin-rail')
+      if (!nextRail || nextRail === rail) return
+      if (rail) observer.unobserve(rail)
+      rail = nextRail
+      observer.observe(rail)
+    }
+    attachRail()
+    const mutations = new MutationObserver(() => {
+      attachRail()
+      measure()
+    })
+    mutations.observe(layout, { attributes: true, attributeFilter: ['style', 'class'], childList: true })
+    window.addEventListener('resize', measure)
+    return () => {
+      observer.disconnect()
+      mutations.disconnect()
+      window.removeEventListener('resize', measure)
+    }
+  }, [
+    editor,
+    viewMode,
+    railWidth,
+    railCollapsed,
+    settings.sidebarWidth,
+    settings.pageZoom,
+    settings.fontSize,
+    treeCollapsed,
+    diffActive,
+  ])
 
   // setContent 走 markdown 时会先转 HTML，行内 HTML 标签会被吞掉；先自己解析成 JSON 再设置。
   // 载入文档不进撤销栈，否则 Ctrl+Z 会把上一篇的正文拉回来。
@@ -1757,6 +1824,12 @@ export default function App() {
       setRisks([])
       setDirty(false)
       setSaveError(null)
+      // 正文接口不可用也恢复上次的工作区树（工作区恢复独立于 /__doc）；不打开正文、不覆盖已清空的页面状态。
+      void hostWorkspacePromise.then((startup) => {
+        if (cancelled || startup.kind !== 'host') return
+        setWorkspace(startup.workspace)
+        setSidebarTab('files')
+      })
     }
 
     const applySession = async (session: import('./lib/session.ts').LastSession) => {
@@ -1795,68 +1868,96 @@ export default function App() {
       }
     }
 
-    const restoreFromSession = async (hostDocument: boolean) => {
-      // 桌面宿主工作区：localStorage 里只存随机 token；宿主按 token 找回 root，页面不拿路径。
-      // 旧版本留下的 FSA 会话仍在 IndexedDB，宿主恢复失败时继续走下面的原路径。
-      if (host) {
-        const saved = loadHostWorkspaceSession()
-        if (saved) {
+    type RestoredHostWorkspace = { workspace: Workspace; path: string; via: 'last' | 'token' }
+    type HostWorkspaceStartup = ({ kind: 'host' } & RestoredHostWorkspace) | { kind: 'none'; notice: string | null }
+
+    /**
+     * 启动第一步（先于 /__doc 发出）：宿主 last → localStorage 旧 token → （调用方再走 FSA 会话）。
+     * 只恢复工作区树并 setWorkspace，不碰正文与 activeFile；失败原因留在 notice 里，等列表/正文就位后再提示。
+     */
+    const restoreHostWorkspaceTree = async (): Promise<HostWorkspaceStartup> => {
+      if (!host) return { kind: 'none', notice: null }
+      let notice: string | null = null
+      let lastOk = false
+      try {
+        const last = await restoreLastHostWorkspace(host)
+        if (last.ok) {
+          lastOk = true
           try {
-            const restored = await restoreHostWorkspace(saved.token, host)
-            if (restored) {
+            const next = await workspaceFromHandle(hostDirectoryHandle(last, host))
+            if (cancelled) return { kind: 'none', notice: null }
+            // 同步给 ref：紧接着 openRestoredWorkspace 的 loadIntoEditor 会读 workspaceRef 决定会话镜像，
+            // 不能等下一轮 effect 才同步（否则可能把宿主工作区误判成单文件并清掉 localStorage 镜像）。
+            workspaceRef.current = next
+            setWorkspace(next)
+            setSidebarTab('files')
+            // 页面 localStorage 只做旧版镜像/后备，真正独立的是宿主 workspaces.json 里的 last。
+            saveHostWorkspaceSession({ token: last.token, name: last.name, path: last.path })
+            return { kind: 'host', workspace: next, path: last.path, via: 'last' }
+          } catch {
+            notice = '上次的文件夹暂时读不到，请重新打开文件夹。'
+          }
+        } else if (last.reason === 'gone') {
+          notice = '上次的文件夹已经不存在，请重新打开文件夹。'
+        } else if (last.reason === 'failed') {
+          notice = '没能恢复上次的文件夹，请重新打开文件夹。'
+        }
+      } catch {
+        notice = '没能恢复上次的文件夹，请重新打开文件夹。'
+      }
+      // 后备一：旧版 localStorage 里的宿主 token（last 没有记录/读树失败/宿主是旧版时仍尽量恢复）。
+      const saved = loadHostWorkspaceSession()
+      if (saved) {
+        try {
+          const restored = await restoreHostWorkspace(saved.token, host)
+          if (restored) {
+            try {
               const next = await workspaceFromHandle(hostDirectoryHandle(restored, host))
-              if (cancelled) return
+              if (cancelled) return { kind: 'none', notice: null }
+              workspaceRef.current = next
               setWorkspace(next)
               setSidebarTab('files')
-              if (!saved.path) return
-              const target = flattenFiles(next.root).find((file) => file.path === saved.path)
-              if (!target) {
-                show('上次打开的文件不在了，已恢复文件夹但没有打开正文。')
-                return
-              }
-              const text = await readNode(target)
-              if (cancelled) return
-              loadIntoEditor(text, target.name, target)
-              saveTargetRef.current = target.handle ? { handle: target.handle, name: target.name } : null
-              return
+              return { kind: 'host', workspace: next, path: saved.path, via: 'token' }
+            } catch {
+              // 读树失败：保留记录，继续尝试 FSA 后备
             }
-            clearHostWorkspaceSession()
-          } catch {
-            // 宿主不可用/超时：保留 token，继续尝试旧的 FSA 会话
           }
+          // token 失效/目录被移走：清掉页面侧旧 token 缓存，避免每次启动重复失败；宿主 last 由宿主自己维护。
+          if (!lastOk) clearHostWorkspaceSession()
+          if (!notice) notice = '上次的文件夹已经不可用，请重新打开文件夹。'
+        } catch {
+          // 宿主超时/异常：保留 localStorage token 供下次重试
+          if (!notice) notice = '没能恢复上次的文件夹，请重新打开文件夹。'
         }
       }
-      const session = await loadSession()
-      if (!session) return
-      const permission = await permissionOf(session.handle)
-      const plan = restorePlan(hostDocument, session, permission)
-      if (plan.action === 'restore') {
-        await applySession(plan.session)
+      return { kind: 'none', notice }
+    }
+
+    /** 没有宿主文档：按恢复记录的树内 path 打开上次文件；不存在只留文件夹并提示。 */
+    const openRestoredWorkspace = async (startup: RestoredHostWorkspace) => {
+      if (!startup.path) return
+      const target = flattenFiles(startup.workspace.root).find((file) => file.path === startup.path)
+      if (!target) {
+        if (!cancelled) show('上次打开的文件不在了，已恢复文件夹但没有打开正文。')
         return
       }
-      if (plan.action !== 'confirm') return
-      const label = plan.session.kind === 'workspace' ? plan.session.name : plan.session.name
-      setNotice({
-        text: `继续上次：${label}？`,
-        kind: 'info',
-        persist: true,
-        action: {
-          label: '继续上次',
-          onClick: () => {
-            void (async () => {
-              const handle = plan.session.handle as FileSystemHandle & {
-                requestPermission?: (descriptor: { mode: 'readwrite' }) => Promise<PermissionState>
-              }
-              const requested = handle.requestPermission
-                ? await handle.requestPermission({ mode: 'readwrite' })
-                : 'granted'
-              if (requested === 'granted') await applySession(plan.session)
-              else setNotice({ text: '没有获得文件夹权限，可以重新打开。', kind: 'error' })
-            })()
-          },
-        },
-      })
+      try {
+        const text = await readNode(target)
+        if (cancelled) return
+        loadIntoEditor(text, target.name, target)
+        saveTargetRef.current = target.handle ? { handle: target.handle, name: target.name } : null
+      } catch (error) {
+        if (cancelled) return
+        show(
+          error instanceof Error && error.message.includes('文件太大')
+            ? '上次打开的文件太大，已恢复文件夹但没有打开它。'
+            : '上次打开的文件读取失败，已恢复文件夹。',
+        )
+      }
     }
+
+    // 先发恢复消息：不等 /__doc；/__doc 的成败也不决定文件夹树是否恢复（独立于宿主文档）。
+    const hostWorkspacePromise = restoreHostWorkspaceTree()
 
     const loadHostDoc = async () => {
       let response: Response
@@ -1868,12 +1969,12 @@ export default function App() {
       }
       const contentType = response.headers.get('content-type') ?? ''
       if (contentType.includes('text/html')) {
-        await restoreFromSession(false)
+        await finishWithoutHostDoc()
         return
       }
       // 404 = 宿主没有当前文档（无 argv 启动）：按普通浏览器启动，恢复会话/草稿/示例
       if (response.status === 404) {
-        await restoreFromSession(false)
+        await finishWithoutHostDoc()
         return
       }
       if (!response.ok) {
@@ -1905,30 +2006,19 @@ export default function App() {
         return
       }
 
-      // 宿主重开：正文走宿主，但上次的文件夹/树也要回来（先于草稿提示）
+      // 宿主重开：正文走宿主，但上次的文件夹/树也要回来（先于草稿提示，且与 /__doc 成败无关）
+      let workspaceReady: Workspace | null = null
       let hostFile: WorkspaceFileNode | null = null
       let hostDir: FileSystemDirectoryHandle | null = null
+      let workspaceNotice: string | null = null
       try {
-        // 宿主工作区优先：last session 是宿主工作区时按 token 恢复文件夹，再按文件名认当前宿主文档
-        if (host) {
-          const saved = loadHostWorkspaceSession()
-          const restored = saved ? await restoreHostWorkspace(saved.token, host) : null
-          if (restored) {
-            const next = await workspaceFromHandle(hostDirectoryHandle(restored, host))
-            if (next && !cancelled) {
-              setWorkspace(next)
-              setSidebarTab('files')
-              const matches = flattenFiles(next.root).filter((file) => file.name === (data.fileName ?? ''))
-              if (matches.length === 1) {
-                hostFile = matches[0]
-                setActiveFile(hostFile)
-                hostDir = await parentDirectory(next, hostFile.path)
-              }
-            }
-          }
-        }
-        // 旧的 FSA 工作区会话（IndexedDB 句柄）：宿主工作区没恢复出当前文件时继续用原路径
-        if (!hostFile) {
+        // 宿主 last 工作区优先（独立于 /__doc 与 localStorage）；失败才用 FSA 工作区会话（仅已授权）
+        const startup = await hostWorkspacePromise
+        if (cancelled) return
+        if (startup.kind === 'host') {
+          workspaceReady = startup.workspace
+        } else {
+          workspaceNotice = startup.notice
           const session = await loadSession()
           if (session?.kind === 'workspace' && (await permissionOf(session.handle)) === 'granted') {
             const next = await refreshWorkspace({
@@ -1939,18 +2029,27 @@ export default function App() {
             if (next && !cancelled) {
               setWorkspace(next)
               setSidebarTab('files')
-              const matches = flattenFiles(next.root).filter((file) => file.name === (data.fileName ?? ''))
-              if (matches.length === 1) {
-                hostFile = matches[0]
-                setActiveFile(hostFile)
-                hostDir = await parentDirectory(next, hostFile.path)
-              }
+              workspaceReady = next
             }
           }
         }
+        if (workspaceReady && !cancelled) {
+          const fileName = data.fileName ?? ''
+          // 只认唯一文件名匹配：/__doc 不暴露宿主绝对路径；多个同名文件时不猜，避免选错。
+          const matches = flattenFiles(workspaceReady.root).filter((file) => file.name === fileName)
+          if (matches.length === 1) {
+            hostFile = matches[0]
+            setActiveFile(hostFile)
+            hostDir = await parentDirectory(workspaceReady, hostFile.path)
+            // 宿主文件在树内：last.path 跟着指向它（打开文件也算最近文件）；在树外则保持原 last.path 不动。
+            if (workspaceReady.hostToken) void touchHostWorkspace(host, workspaceReady.hostToken, hostFile.path)
+          }
+        }
       } catch {
-        // 文件夹恢复失败不影响宿主正文
+        // 文件夹恢复失败不影响宿主正文；下一轮启动再试（宿主 last 仍在）
       }
+      // 有宿主正文时也保留文件夹树：恢复失败只给中文提示，不丢当前正文、不清工作区状态。
+      if (workspaceNotice && !workspaceReady && !cancelled) show(workspaceNotice)
 
       // 批注只取一个来源：workspace 缓存优先，没有才读宿主；先于草稿提示
       annotationsHydratedRef.current = false
@@ -2024,6 +2123,52 @@ export default function App() {
       }
 
       applyHostPayload(data)
+    }
+
+    /** 没有宿主文档（浏览器 / 404 / SPA fallback）：宿主 last 工作区 → 旧 token → FSA 会话。 */
+    const finishWithoutHostDoc = async () => {
+      const startup = await hostWorkspacePromise
+      if (cancelled) return
+      if (startup.kind === 'host') {
+        await openRestoredWorkspace(startup)
+        return
+      }
+      // 旧的 FSA 会话（IndexedDB）：宿主工作区没有恢复出来时走原路径；prompt 只提示「继续上次」。
+      const session = await loadSession()
+      if (session) {
+        const permission = await permissionOf(session.handle)
+        const plan = restorePlan(false, session, permission)
+        if (plan.action === 'restore') {
+          await applySession(plan.session)
+          return
+        }
+        if (plan.action === 'confirm') {
+          const label = plan.session.kind === 'workspace' ? plan.session.name : plan.session.name
+          setNotice({
+            text: `继续上次：${label}？`,
+            kind: 'info',
+            persist: true,
+            action: {
+              label: '继续上次',
+              onClick: () => {
+                void (async () => {
+                  const handle = plan.session.handle as FileSystemHandle & {
+                    requestPermission?: (descriptor: { mode: 'readwrite' }) => Promise<PermissionState>
+                  }
+                  const requested = handle.requestPermission
+                    ? await handle.requestPermission({ mode: 'readwrite' })
+                    : 'granted'
+                  if (requested === 'granted') await applySession(plan.session)
+                  else setNotice({ text: '没有获得文件夹权限，可以重新打开。', kind: 'error' })
+                })()
+              },
+            },
+          })
+          return
+        }
+      }
+      // 没有可恢复的后备时才提示上次工作区恢复失败（有 FSA 会话接上就不再打扰）
+      if (startup.notice) show(startup.notice)
     }
 
     void loadHostDoc()
@@ -3025,6 +3170,9 @@ export default function App() {
       openedBaselineRef.current = baselineRef.current
       setDocName(name)
       setActiveFile(file)
+      // 打开/新建宿主工作区文件都走这里：把宿主 last.path 更新为树内路径（只带 token 与相对路径）。
+      const openedHostToken = hostTokenOf(file?.handle)
+      if (openedHostToken && file) void touchHostWorkspace(host, openedHostToken, file.path)
       cancelAutoSaveRef.current()
       setAutoSaveState('idle')
       setAutoSavedAt(null)
@@ -3120,7 +3268,7 @@ export default function App() {
         })()
       }
     },
-    [editor, enterSourceFor, flushAnnotationWrite, setMarkdown, restoreAnnotationsFor, syncDocInfo, rememberDisk, markHostMode, workspaceResolver],
+    [editor, enterSourceFor, flushAnnotationWrite, setMarkdown, restoreAnnotationsFor, syncDocInfo, rememberDisk, markHostMode, workspaceResolver, host],
   )
 
   // 切换文档前先拦住未保存的改动。
@@ -3160,15 +3308,18 @@ export default function App() {
         setSidebarTab('files')
         setNotice(null)
         // 新开的宿主工作区立刻记住 token（path 先留空，打开文件后再写路径）；FSA 工作区清掉旧宿主会话
-        if (next.hostToken) saveHostWorkspaceSession({ token: next.hostToken, name: next.name, path: '' })
-        else clearHostWorkspaceSession()
+        if (next.hostToken) {
+          saveHostWorkspaceSession({ token: next.hostToken, name: next.name, path: '' })
+          // workspace-open 已在宿主写 last；再按协议 touch 一次空 path（显式、幂等）：打开文件夹就是最近工作区
+          void touchHostWorkspace(host, next.hostToken, '')
+        } else clearHostWorkspaceSession()
         // 换工作区：旧回收站里的凭据不再可信（第 84 轮 B-142）
         setRestoreEntry((current) => nextRestoreEntry(current, { type: 'workspace-changed' }))
       }
     } catch (error) {
       setNotice({ text: messageOf(error), kind: 'error' })
     }
-  }, [])
+  }, [host])
 
   /** 超大文件被拒时说清正文仍是哪一篇：否则用户以为窗口里是刚点的大文件，Ctrl+S 会写错篇 */
   const tooLargeNote = useCallback(
@@ -3272,6 +3423,10 @@ export default function App() {
           setWorkspace(next)
           setSidebarTab('files')
           setNotice(null)
+          if (next.hostToken) {
+            saveHostWorkspaceSession({ token: next.hostToken, name: next.name, path: '' })
+            void touchHostWorkspace(host, next.hostToken, '')
+          }
           show(`已打开文件夹「${next.name}」`)
         } catch (error) {
           setNotice({ text: messageOf(error), kind: 'error' })
@@ -3302,7 +3457,7 @@ export default function App() {
         setNotice({ text: messageOf(error), kind: 'error' })
       }
     },
-    [requestLoad, show, tooLargeNote],
+    [requestLoad, show, tooLargeNote, host],
   )
 
   /** 刷新文件树：adopt=按新路径重绑（新建/另存为/改名）；check=找不到就清成只能另存为；
@@ -3514,6 +3669,11 @@ export default function App() {
           // 草稿名同步失败不影响磁盘改名
         }
       }
+      if (wasActive) {
+        // 当前文件改名/移动：宿主 last.path 跟着改成新树内路径
+        const renamedHostToken = hostTokenOf(oldFile.handle)
+        if (renamedHostToken) void touchHostWorkspace(host, renamedHostToken, newPath)
+      }
 
       const space = workspaceRef.current
       if (space && oldFile.name !== newName && cacheKey(oldFile.name) !== cacheKey(newName)) {
@@ -3547,7 +3707,7 @@ export default function App() {
       await refreshTree({ mode: 'adopt', activePath: newPath, announce: false })
       show(`已重命名：${oldFile.name} → ${newName}`)
     },
-    [activeFile, refreshTree, show],
+    [activeFile, refreshTree, show, host],
   )
 
   /**
@@ -3947,9 +4107,12 @@ export default function App() {
       setActiveFile(file)
       // 保存成功只在状态栏反馈：不要把「已刷新：新增 1 个」当 toast 弹到页面底部
       await refreshTree({ mode: 'adopt', activePath: file.path, announce: false })
+      // 新建/根目录保存成功：宿主 last.path 指向新文件
+      const savedHostToken = hostTokenOf(handle)
+      if (space.hostToken && savedHostToken === space.hostToken) void touchHostWorkspace(host, savedHostToken, file.path)
       return true
     },
-    [finishSaved, refreshTree, rootNames],
+    [finishSaved, refreshTree, rootNames, host],
   )
 
   /**
@@ -4097,6 +4260,9 @@ export default function App() {
             docId: startedDocId,
             path: startedPath,
           })
+          // 保存成功：宿主工作区文件把宿主 last.path 更新为当前树内路径
+          const savedHostToken = hostTokenOf(target.handle)
+          if (ok && savedHostToken && startedPath) void touchHostWorkspace(host, savedHostToken, startedPath)
           // digest 用 LF 规范形、字节数用真正写盘的 withEol（CRLF 文件字节更长）
           if (ok) recordRevision(cacheKey(target.name), normalized, withEol)
           return ok
@@ -4143,7 +4309,7 @@ export default function App() {
         return false
       }
     },
-    [activeFile, discardDraftFor, finishSaved, performSaveAs, recordRevision, saveBlob, saveIntoWorkspace],
+    [activeFile, discardDraftFor, finishSaved, performSaveAs, recordRevision, saveBlob, saveIntoWorkspace, host],
   )
 
   /**
@@ -5002,6 +5168,9 @@ export default function App() {
       savingRef.current = false
       setSaveError(null)
       setHostDoc((previous) => (previous ? { ...previous, mtime: Number(payload.mtime ?? previous.mtime) } : previous))
+      // 宿主文档在树内：保存成功把 last.path 指向它；树外（activeFile 为空或不是宿主句柄）保持原记录不动
+      const treeHostToken = hostTokenOf(activeFile?.handle)
+      if (treeHostToken && activeFile) void touchHostWorkspace(host, treeHostToken, activeFile.path)
       autoFailCountRef.current = 0
       setAutoSaveState('idle')
       setAutoSavedAt(null)
@@ -5023,7 +5192,7 @@ export default function App() {
         }
       }
     },
-    [flashManualSaved, hostDoc, performSwitch, rememberDisk],
+    [flashManualSaved, hostDoc, performSwitch, rememberDisk, activeFile, host],
   )
 
   useEffect(() => {
@@ -5545,8 +5714,8 @@ export default function App() {
       ...next,
       fontSize: clampFontSize(next.fontSize),
       keybindings: resolveKeybindings(next.keybindings),
-      // issue #4：模板非法（空串 / 未知占位符 / 超长）保存时回退默认模板
-      headingNumberTemplate: normalizeHeadingTemplate(next.headingNumberTemplate),
+      // issue #4：六级模板逐级归一（空串 = 不显示编号，非法项回退该级默认）
+      headingNumberTemplates: normalizeHeadingNumberTemplates(next.headingNumberTemplates),
     }
     setSettings(safe)
     saveSettings(safe)
@@ -5933,9 +6102,9 @@ export default function App() {
         if (kind === 'html') {
           const bodyHtml = editor.getHTML()
           // 第 76 轮 B-134：目录是 Decoration.widget，getHTML() 里没有；按文档重建目录与锚点
-          // issue #4：编号开关打开时，正文标题、目录条目与 HTML 导出用同一套计数器；不改 Markdown
-          const headingTemplate = settings.headingNumbering
-            ? normalizeHeadingTemplate(settings.headingNumberTemplate)
+          // issue #4：编号开关打开时，正文标题、目录条目与 HTML 导出用同一套计数器与逐级模板；不改 Markdown
+          const headingTemplates = settings.headingNumbering
+            ? normalizeHeadingNumberTemplates(settings.headingNumberTemplates)
             : undefined
           const html = buildHtmlDocument({
             title: docName,
@@ -5944,13 +6113,13 @@ export default function App() {
               buildExportToc(
                 editor.state.doc,
                 originalText,
-                headingTemplate === undefined ? undefined : { headingTemplate },
+                headingTemplates === undefined ? undefined : { headingTemplates },
               ),
             ),
             fontSize: settings.fontSize,
             frontmatter: frontmatterRef.current,
             footnotes: footnotesRef.current,
-            headingTemplate,
+            headingTemplates,
           })
           const name = exportName(docName, 'html')
           saveBlob(name, html, 'text/html;charset=utf-8')
@@ -5977,7 +6146,7 @@ export default function App() {
       currentMarkdown,
       settings.fontSize,
       settings.headingNumbering,
-      settings.headingNumberTemplate,
+      settings.headingNumberTemplates,
       saveBlob,
       show,
       sourceMode,
@@ -5997,13 +6166,17 @@ export default function App() {
       show('先回到编辑视图，再写入标题编号。')
       return
     }
-    const plan = planHeadingNumberWrites(editor.state.doc, settings.headingNumberTemplate)
+    const plan = planHeadingNumberWrites(editor.state.doc, settings.headingNumberTemplates)
     if (plan.total === 0) {
       show('这篇没有标题，未写入编号。')
       return
     }
     if (plan.writes.length === 0) {
-      show('标题已经带编号，未重复写入。')
+      show(
+        plan.noNumber === plan.total
+          ? '当前六级模板都没有算出编号（留空或没有可用占位符），未写入。'
+          : '标题已经带编号，未重复写入。',
+      )
       return
     }
     const transaction = editor.state.tr
@@ -6755,7 +6928,7 @@ export default function App() {
                   footnotes={footnotes}
                   tocActive={editor ? hasTocSource(editor.state.doc, rawTextRef.current) : false}
                   headingNumbering={settings.headingNumbering}
-                  headingTemplate={settings.headingNumberTemplate}
+                  headingTemplates={settings.headingNumberTemplates}
                 />
               )
             })()
@@ -6780,7 +6953,7 @@ export default function App() {
               ref={layoutRef}
               className={`doc-layout${sourceMode || diffActive ? ' source-hidden' : ''}${
                 railCollapsed ? ' is-rail-collapsed' : ''
-              }`}
+              }${headingGutter ? ' sl-heading-gutter' : ''}`}
               hidden={sourceMode || diffActive}
               style={{ '--rail-width': `${railWidth}px` } as CSSProperties}
             >

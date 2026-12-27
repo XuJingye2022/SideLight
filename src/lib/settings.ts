@@ -2,7 +2,13 @@ import { DEFAULT_KEYBINDINGS, resolveKeybindings, type Keybindings } from './key
 import { DEFAULT_USER_PROMPT } from './prompt.ts'
 import type { SearchProvider } from './search.ts'
 import { isThemeChoice, type ThemeChoice } from './themes.ts'
-import { DEFAULT_HEADING_TEMPLATE, normalizeHeadingTemplate } from './headingNumbers.ts'
+import {
+  DEFAULT_HEADING_TEMPLATES,
+  LEGACY_DEFAULT_HEADING_TEMPLATE,
+  isValidHeadingTemplate,
+  normalizeHeadingNumberTemplates,
+  type HeadingNumberTemplates,
+} from './headingNumbers.ts'
 
 /** 三档模式 + 内置主题 id（清单在 themes.ts） */
 export type ThemeMode = ThemeChoice
@@ -38,8 +44,11 @@ export type Settings = {
   showHeadingLevels: boolean
   /** issue #4：编辑视图 / 预览 / HTML 导出里给标题加自动编号（默认关；不改源 Markdown） */
   headingNumbering: boolean
-  /** issue #4：编号模板（`{1}`–`{6}` 占位符与普通文字，≤40 字符；非法值回退默认模板） */
-  headingNumberTemplate: string
+  /**
+   * issue #4：H1–H6 各自的编号模板（六级）。空串 = 这一级不显示编号但计数器照常递增；
+   * 非法值逐级回退该级默认。旧版单条 `headingNumberTemplate` 只在 loadSettings 里读一次做迁移。
+   */
+  headingNumberTemplates: HeadingNumberTemplates
   /** 设置结构版本：用来区分「旧存档的默认值」与「用户显式选择」，见 SETTINGS_VERSION */
   settingsVersion: number
 }
@@ -89,7 +98,7 @@ export const DEFAULT_SETTINGS: Settings = {
   // issue #4：级别标记默认开、自动编号默认关；旧存档缺键走这两个默认，不升 SETTINGS_VERSION
   showHeadingLevels: true,
   headingNumbering: false,
-  headingNumberTemplate: DEFAULT_HEADING_TEMPLATE,
+  headingNumberTemplates: [...DEFAULT_HEADING_TEMPLATES] as HeadingNumberTemplates,
   settingsVersion: SETTINGS_VERSION,
 }
 
@@ -123,13 +132,46 @@ export function clampSidebarWidth(value: number): number {
   return Math.min(MAX_SIDEBAR_WIDTH, Math.max(MIN_SIDEBAR_WIDTH, Math.round(value)))
 }
 
-/** 落盘形状：新键 userPrompt；旧版把字段叫 analysisPrompt，读的时候兼容一次 */
-type StoredSettings = Partial<Settings> & { analysisPrompt?: string }
+/**
+ * 落盘形状：新键 userPrompt；旧版把字段叫 analysisPrompt，读的时候兼容一次。
+ * headingNumberTemplate 是 0.32.3–0.35.0 的单条模板旧键，只在 loadSettings 里迁移。
+ */
+type StoredSettings = Partial<Omit<Settings, 'headingNumberTemplates'>> & {
+  analysisPrompt?: string
+  headingNumberTemplates?: unknown
+  headingNumberTemplate?: unknown
+}
+
+/** 没有存档 / 读到坏 JSON 时也返回独立的模板数组，调用方改返回值不会污染 DEFAULT_SETTINGS */
+function freshDefaultSettings(): Settings {
+  return { ...DEFAULT_SETTINGS, headingNumberTemplates: [...DEFAULT_HEADING_TEMPLATES] as HeadingNumberTemplates }
+}
+
+/**
+ * 0.35.0 反馈②：单条旧模板 → 六级模板。不升 SETTINGS_VERSION：
+ * - 存档已有 headingNumberTemplates（六级数组）→ 逐级归一（空串保留为「不显示」，非法回退该级默认）；
+ * - 否则看旧键 headingNumberTemplate：旧默认（以及旧逻辑会回退成旧默认的空 / 非法值）→ 六级默认；
+ *   自定义合法旧模板 → 复制到六级，保留旧版「一条模板管所有级别」的输出；
+ * - 两个键都没有（更老的存档 / 新用户）→ 六级默认。
+ */
+function migrateHeadingNumberTemplates(parsed: StoredSettings): HeadingNumberTemplates {
+  if (Array.isArray(parsed.headingNumberTemplates)) {
+    return normalizeHeadingNumberTemplates(parsed.headingNumberTemplates)
+  }
+  const legacy = parsed.headingNumberTemplate
+  if (typeof legacy === 'string') {
+    const text = legacy.trim()
+    if (isValidHeadingTemplate(text) && text !== LEGACY_DEFAULT_HEADING_TEMPLATE) {
+      return normalizeHeadingNumberTemplates([text, text, text, text, text, text])
+    }
+  }
+  return normalizeHeadingNumberTemplates(undefined)
+}
 
 export function loadSettings(): Settings {
   try {
     const raw = localStorage.getItem(STORAGE_KEY)
-    if (!raw) return { ...DEFAULT_SETTINGS }
+    if (!raw) return freshDefaultSettings()
     const parsed = JSON.parse(raw) as StoredSettings
     const savedPrompt =
       typeof parsed.userPrompt === 'string'
@@ -170,13 +212,13 @@ export function loadSettings(): Settings {
       // issue #4：缺键按默认（级别显示开、编号关）；非布尔真值不算打开编号
       showHeadingLevels: parsed.showHeadingLevels !== false,
       headingNumbering: parsed.headingNumbering === true,
-      // issue #4：缺键 / 非字符串 / 空串 / 非法占位符 / 超长 → 默认模板
-      headingNumberTemplate: normalizeHeadingTemplate(parsed.headingNumberTemplate ?? DEFAULT_SETTINGS.headingNumberTemplate),
+      // issue #4：六级模板；旧单条 headingNumberTemplate 在这里一次性迁移（新键优先）
+      headingNumberTemplates: migrateHeadingNumberTemplates(parsed),
       // 读出来就带当前版本：下次 save 落盘即是已迁移的形状
       settingsVersion: SETTINGS_VERSION,
     }
   } catch {
-    return { ...DEFAULT_SETTINGS }
+    return freshDefaultSettings()
   }
 }
 

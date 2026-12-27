@@ -380,7 +380,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         case "close-answer":
             handleCloseAnswer(body)
 
-        case "workspace-open", "workspace-restore", "workspace-list", "workspace-read", "workspace-write", "workspace-create", "workspace-delete", "workspace-rename", "workspace-stat", "workspace-same":
+        case "workspace-open", "workspace-restore", "workspace-restore-last", "workspace-list", "workspace-read", "workspace-write", "workspace-create", "workspace-delete", "workspace-rename", "workspace-stat", "workspace-same", "workspace-touch":
             send(MacWorkspace.handle(type: type, id: id, body: body))
 
         case "forget":

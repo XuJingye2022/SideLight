@@ -30,8 +30,8 @@ export type ExportToc = {
   nav: string
 }
 
-/** 导出目录的可选项：headingTemplate 传了就给目录条目也加上同一套编号（与标题、编辑视图一致） */
-export type ExportTocOptions = { headingTemplate?: string }
+/** 导出目录的可选项：headingTemplates 传了就给目录条目也加上同一套逐级编号（与标题、编辑视图一致） */
+export type ExportTocOptions = { headingTemplates?: readonly string[] }
 
 /** 文档口径的目录：没有标题、没有 `[TOC]` 段落、或原文里标记行全被转义时 null（导出保留字面） */
 export function buildExportToc(
@@ -45,8 +45,8 @@ export function buildExportToc(
   const ids = entries.map((_entry, index) => `sl-toc-${index}`)
   // issue #4：目录只收顶层标题，编号却是全体标题按文档顺序算的——按位置把顶层条目的编号取回来
   const numbers = new Map<number, string>()
-  if (options?.headingTemplate !== undefined) {
-    for (const heading of numberHeadingsInDoc(doc, options.headingTemplate)) numbers.set(heading.from, heading.number)
+  if (options?.headingTemplates !== undefined) {
+    for (const heading of numberHeadingsInDoc(doc, options.headingTemplates)) numbers.set(heading.from, heading.number)
   }
   const items = entries.map(
     (entry, index) => {
@@ -156,8 +156,8 @@ export type HtmlExportOptions = {
   frontmatter?: string
   /** 脚注定义块，渲染成文末的注释列表 */
   footnotes?: string
-  /** issue #4：传了就给正文标题加自动编号（与编辑视图 / 预览同一套规则）；不传保持原样 */
-  headingTemplate?: string
+  /** issue #4：六级模板传了就给正文标题加自动编号（与编辑视图 / 预览同一套规则）；不传保持原样 */
+  headingTemplates?: readonly string[]
 }
 
 /** 续行判据与 `footnotes.ts:3` 同一套：4 空格或 tab 开头 + 非空白 */
@@ -292,7 +292,7 @@ const STYLES = `
   nav.sl-toc a.sl-toc-item[data-level="4"],
   nav.sl-toc a.sl-toc-item[data-level="5"],
   nav.sl-toc a.sl-toc-item[data-level="6"] { padding-left: 3.4em; }
-  /* issue #4：标题自动编号（只在传了 headingTemplate 时输出）。颜色与屏幕的 --ink-faint 一致：
+  /* issue #4：标题自动编号（只在传了 headingTemplates 时输出）。颜色与屏幕的 --ink-faint 一致：
      浅色 #666c72 / 深色 #9aa0a6 / 打印回 #666c72；数字等宽，与标题文字之间留一个空格。 */
   .sl-hnumber {
     color: #666c72;
@@ -384,7 +384,8 @@ export function buildHtmlDocument(options: HtmlExportOptions): string {
   const font = options.fontFamily ?? '"Source Han Serif SC", "Noto Serif SC", "Songti SC", Georgia, serif'
   const bodyHtml = replaceMathHtml(options.bodyHtml, renderMathml)
   // issue #4：编号只加在输出上（正文先渲染 MathML，再插编号；脚注的「注释」标题不参与编号）
-  const numberedHtml = options.headingTemplate === undefined ? bodyHtml : applyHeadingNumberHtml(bodyHtml, options.headingTemplate)
+  const numberedHtml =
+    options.headingTemplates === undefined ? bodyHtml : applyHeadingNumberHtml(bodyHtml, options.headingTemplates)
 
   return `<!doctype html>
 <html lang="zh-CN">

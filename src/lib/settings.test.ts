@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import { DEFAULT_USER_PROMPT } from './prompt.ts'
+import { numberHeadings } from './headingNumbers.ts'
 import { promptFingerprint, LEGACY_PROMPT_FINGERPRINT, LEGACY_PROMPT_FINGERPRINT_V2 } from './settings.ts'
 
 // 第 26–34 轮的默认提示词（795 字，整段当 system 用）：从 `git show HEAD:src/lib/prompt.ts` 原样拷来。
@@ -235,39 +236,116 @@ test('sidebarWidth：落盘后读回同一值，不影响整页缩放那两条�
   assert.equal(loadSettings().sidebarWidth, 300)
 })
 
-/* ── issue #4：标题级别显示与自动编号设置（默认值、缺键迁移、非法模板回退） ── */
+/* ── issue #4 + 0.35.0 反馈②：标题级别显示 / 自动编号 / 六级模板（默认、迁移、校验） ── */
 
-const DEFAULT_HEADING_TEMPLATE = '{1}.{2}.{3}.{4}.{5}.{6}'
+const DEFAULT_TEMPLATES = ['{1}', '{1}.{2}', '{1}.{2}.{3}', '{1}.{2}.{3}.{4}', '{1}.{2}.{3}.{4}.{5}', '{1}.{2}.{3}.{4}.{5}.{6}']
+const LEGACY_DEFAULT = '{1}.{2}.{3}.{4}.{5}.{6}'
 
-test('标题设置：默认显示级别、不自动编号、默认模板；不升 SETTINGS_VERSION', async () => {
+test('标题设置：默认显示级别、不自动编号、六级默认模板；不升 SETTINGS_VERSION（仍 2）', async () => {
   const { loadSettings, DEFAULT_SETTINGS, SETTINGS_VERSION } = await setup(undefined)
   assert.equal(DEFAULT_SETTINGS.showHeadingLevels, true)
   assert.equal(DEFAULT_SETTINGS.headingNumbering, false)
-  assert.equal(DEFAULT_SETTINGS.headingNumberTemplate, DEFAULT_HEADING_TEMPLATE)
+  assert.deepEqual(DEFAULT_SETTINGS.headingNumberTemplates, DEFAULT_TEMPLATES)
+  assert.equal('headingNumberTemplate' in DEFAULT_SETTINGS, false, '旧单条键不再是设置字段')
   const loaded = loadSettings()
   assert.equal(loaded.showHeadingLevels, true)
   assert.equal(loaded.headingNumbering, false)
-  assert.equal(loaded.headingNumberTemplate, DEFAULT_HEADING_TEMPLATE)
-  assert.equal(SETTINGS_VERSION, 2, 'issue #4 不升设置版本')
+  assert.deepEqual(loaded.headingNumberTemplates, DEFAULT_TEMPLATES)
+  assert.equal(SETTINGS_VERSION, 2, '按 headingNumberTemplates 键是否存在迁移，不升设置版本')
+  assert.equal(loaded.settingsVersion, 2)
+  // loadSettings 返回的模板数组是独立副本：改它不会污染 DEFAULT_SETTINGS
+  loaded.headingNumberTemplates[0] = '被改了{1}'
+  assert.equal(DEFAULT_SETTINGS.headingNumberTemplates[0], '{1}')
 })
 
-test('标题设置：旧存档缺这三个键读成默认，明确保存的值原样读回', async () => {
+test('标题设置：更老存档（两个模板键都没有）读成六级默认；明确保存的六级数组原样读回', async () => {
   const old = await setup({ fontSize: 17, settingsVersion: 2 })
   assert.equal(old.loadSettings().showHeadingLevels, true)
   assert.equal(old.loadSettings().headingNumbering, false)
-  assert.equal(old.loadSettings().headingNumberTemplate, DEFAULT_HEADING_TEMPLATE)
+  assert.deepEqual(old.loadSettings().headingNumberTemplates, DEFAULT_TEMPLATES)
 
+  const custom = ['第{1}章', '第{1}.{2}节', '', '{1}.{2}.{3}.{4}', '  {1}、{2}、{3}、{4}、{5}  ', '{1}']
   const saved = await setup({
     showHeadingLevels: false,
     headingNumbering: true,
-    headingNumberTemplate: '第{1}章 · {2}',
+    headingNumberTemplates: custom,
     settingsVersion: 2,
   })
   const loaded = saved.loadSettings()
   assert.equal(loaded.showHeadingLevels, false, '显式关掉级别显示要保留')
   assert.equal(loaded.headingNumbering, true)
-  assert.equal(loaded.headingNumberTemplate, '第{1}章 · {2}')
+  assert.deepEqual(loaded.headingNumberTemplates, [
+    '第{1}章',
+    '第{1}.{2}节',
+    '',
+    '{1}.{2}.{3}.{4}',
+    '{1}、{2}、{3}、{4}、{5}',
+    '{1}',
+  ])
   assert.equal(loaded.settingsVersion, 2)
+})
+
+test('旧单条模板迁移：旧默认 → 六级默认；自定义旧模板 → 复制到六级（保留旧行为）', async () => {
+  // 0.32.3–0.35.0 的旧默认（没有 headingNumberTemplates 键）
+  const fromOldDefault = await setup({ headingNumberTemplate: LEGACY_DEFAULT, headingNumbering: true, settingsVersion: 2 })
+  assert.deepEqual(fromOldDefault.loadSettings().headingNumberTemplates, DEFAULT_TEMPLATES)
+  assert.equal(fromOldDefault.loadSettings().headingNumbering, true)
+
+  // 旧默认带首尾空白：同样识别为旧默认
+  const spacedDefault = await setup({ headingNumberTemplate: `  ${LEGACY_DEFAULT}  ` })
+  assert.deepEqual(spacedDefault.loadSettings().headingNumberTemplates, DEFAULT_TEMPLATES)
+
+  // 自定义旧模板：复制到六级，输出与旧版「一条模板管所有级别」一致
+  const custom = await setup({ headingNumberTemplate: '第{1}章', headingNumbering: true })
+  const migrated = custom.loadSettings()
+  assert.deepEqual(migrated.headingNumberTemplates, ['第{1}章', '第{1}章', '第{1}章', '第{1}章', '第{1}章', '第{1}章'])
+  // 旧行为对照：旧版单模板「第{1}章」在 H1/H2/H2 上给 第1章 / 第1章 / 第1章；复制到六级后结果相同
+  assert.deepEqual(numberHeadings([1, 2, 2], migrated.headingNumberTemplates), ['第1章', '第1章', '第1章'])
+
+  const custom2 = await setup({ headingNumberTemplate: '  {1}-{2}  ' })
+  const migrated2 = custom2.loadSettings()
+  assert.deepEqual(migrated2.headingNumberTemplates, ['{1}-{2}', '{1}-{2}', '{1}-{2}', '{1}-{2}', '{1}-{2}', '{1}-{2}'])
+  // 旧行为在 H3+ 上：旧版单模板 '{1}-{2}' 没有 {3}，H3 只取 {1}、{2}（H1=1、H2=1）给 1-1；
+  // 复制到六级后 H3/H4 用同一模板也仍是 1-1，与旧版输出一致
+  assert.deepEqual(numberHeadings([1, 2, 3], migrated2.headingNumberTemplates), ['1', '1-1', '1-1'])
+  assert.deepEqual(numberHeadings([1, 2, 3, 4], migrated2.headingNumberTemplates), ['1', '1-1', '1-1', '1-1'])
+})
+
+test('旧单条模板迁移：旧逻辑会回退成旧默认的空 / 非法值 → 六级默认；新键存在时优先于旧键', async () => {
+  for (const bad of ['', '   ', '{0}', '{7}', '{a}', '{}', '{{1}}', '{1', '第章', 'x'.repeat(41), 42, null, { t: 1 }]) {
+    const mod = await setup({ headingNumberTemplate: bad, settingsVersion: 2 })
+    assert.deepEqual(mod.loadSettings().headingNumberTemplates, DEFAULT_TEMPLATES, `旧模板 ${JSON.stringify(bad)} 应迁成六级默认`)
+  }
+  const trimmed = await setup({ headingNumberTemplate: '  （{1}）  ' })
+  assert.deepEqual(trimmed.loadSettings().headingNumberTemplates, ['（{1}）', '（{1}）', '（{1}）', '（{1}）', '（{1}）', '（{1}）'])
+
+  // 新键（六级数组）存在：逐级归一；旧键不再参与
+  const both = await setup({
+    headingNumberTemplates: ['第{1}章', '第{1}.{2}节', '', '{bad', '{1}.{2}', '{1}.{2}.{3}.{4}.{5}.{6}'],
+    headingNumberTemplate: '旧键{1}',
+  })
+  assert.deepEqual(both.loadSettings().headingNumberTemplates, [
+    '第{1}章',
+    '第{1}.{2}节',
+    '',
+    '{1}.{2}.{3}.{4}',
+    '{1}.{2}',
+    '{1}.{2}.{3}.{4}.{5}.{6}',
+  ])
+})
+
+test('六级数组存档：空串保留（该级不显示），非法项只回退该级默认，短数组 / 坏类型不崩', async () => {
+  // 空串 / 全空白是合法值，不能回退默认；非法项回退该级默认，不牵连其它级
+  const mixed = await setup({ headingNumberTemplates: ['', '   ', '{7}', '普通文字', 'x'.repeat(41), '第{6}节'] })
+  assert.deepEqual(mixed.loadSettings().headingNumberTemplates, ['', '', '{1}.{2}.{3}', '{1}.{2}.{3}.{4}', '{1}.{2}.{3}.{4}.{5}', '第{6}节'])
+  // 短数组：缺的级补默认
+  const short = await setup({ headingNumberTemplates: ['第{1}章', '第{1}.{2}节'] })
+  assert.deepEqual(short.loadSettings().headingNumberTemplates, ['第{1}章', '第{1}.{2}节', '{1}.{2}.{3}', '{1}.{2}.{3}.{4}', '{1}.{2}.{3}.{4}.{5}', '{1}.{2}.{3}.{4}.{5}.{6}'])
+  // 非数组（也不是旧键）：回退六级默认，不崩
+  for (const bad of ['第{1}章', 42, { 1: '第{1}章' }, null]) {
+    const mod = await setup({ headingNumberTemplates: bad })
+    assert.deepEqual(mod.loadSettings().headingNumberTemplates, DEFAULT_TEMPLATES)
+  }
 })
 
 test('标题设置：编号开关只认布尔 true；非真值不算打开（序列化/旧档脏值不误开）', async () => {
@@ -282,32 +360,25 @@ test('标题设置：编号开关只认布尔 true；非真值不算打开（序
   }
 })
 
-test('标题设置：非法模板回退默认（空串 / 未知占位符 / 无占位符 / 超长 / 非字符串）', async () => {
-  for (const bad of ['', '   ', '{0}', '{7}', '{a}', '{}', '{{1}}', '{1', '第章', 'x'.repeat(41), 42, null, { t: 1 }]) {
-    const mod = await setup({ headingNumberTemplate: bad })
-    assert.equal(mod.loadSettings().headingNumberTemplate, DEFAULT_HEADING_TEMPLATE, `模板 ${JSON.stringify(bad)} 应回退默认`)
-  }
-  const good = await setup({ headingNumberTemplate: '  （{1}）  ' })
-  assert.equal(good.loadSettings().headingNumberTemplate, '（{1}）')
-})
-
-test('标题设置：落盘后读回同一份，SETTINGS_VERSION 仍为 2', async () => {
-  const { storage, loadSettings, saveSettings } = await setup(undefined)
+test('标题设置：落盘写 headingNumberTemplates（旧键不再写），读回同一份，SETTINGS_VERSION 仍为 2', async () => {
+  const { storage, loadSettings, saveSettings } = await setup({ headingNumberTemplate: '旧{1}', headingNumbering: true })
   const loaded = loadSettings()
   loaded.showHeadingLevels = false
   loaded.headingNumbering = true
-  loaded.headingNumberTemplate = '{1}-{2}'
+  loaded.headingNumberTemplates = ['第{1}章', '第{1}.{2}节', '', '{1}.{2}.{3}.{4}', '{1}.{2}.{3}.{4}.{5}', '{1}.{2}.{3}.{4}.{5}.{6}']
   saveSettings(loaded)
   const saved = JSON.parse(storage.getItem(KEY) as string) as Record<string, unknown>
   assert.equal(saved.settingsVersion, 2)
   assert.equal(saved.showHeadingLevels, false)
   assert.equal(saved.headingNumbering, true)
-  assert.equal(saved.headingNumberTemplate, '{1}-{2}')
+  assert.deepEqual(saved.headingNumberTemplates, ['第{1}章', '第{1}.{2}节', '', '{1}.{2}.{3}.{4}', '{1}.{2}.{3}.{4}.{5}', '{1}.{2}.{3}.{4}.{5}.{6}'])
+  assert.equal('headingNumberTemplate' in saved, false, '落盘只留新键，不再写旧单条模板')
+
   const again = await setup(saved)
   const read = again.loadSettings()
   assert.equal(read.showHeadingLevels, false)
   assert.equal(read.headingNumbering, true)
-  assert.equal(read.headingNumberTemplate, '{1}-{2}')
+  assert.deepEqual(read.headingNumberTemplates, ['第{1}章', '第{1}.{2}节', '', '{1}.{2}.{3}.{4}', '{1}.{2}.{3}.{4}.{5}', '{1}.{2}.{3}.{4}.{5}.{6}'])
   assert.equal(read.settingsVersion, 2)
   // 不影响既有设置链
   assert.equal(read.pageZoom, 100)

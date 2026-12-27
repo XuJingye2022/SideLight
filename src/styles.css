@@ -328,6 +328,9 @@ button:disabled {
   justify-content: center;
   padding: 52px 0 220px 32px;
   min-height: 100%;
+  /* 0.35.0 反馈①：标题级别药丸挂在标题块左侧的页边空白（绝对定位、不占列宽）；gap 与
+     src/lib/headingGutter.ts 的 HEADING_PILL_GAP_PX 同值，药丸 width 2.15rem 同 HEADING_PILL_WIDTH_REM。 */
+  --sl-heading-gap: 6px;
 }
 
 .doc-column {
@@ -336,9 +339,6 @@ button:disabled {
   max-width: 36rem;
   margin: 0 auto;
   position: relative;
-  /* issue #4：标题级别标记在缩进槽里；正文列太窄（缩放 / 宽窗挤压）时用容器查询把它收起、取消缩进 */
-  container-type: inline-size;
-  container-name: doc-column;
 }
 
 /* 源码模式：编辑视图保留排版、只把尺寸收成 0，不卸载编辑器。
@@ -765,6 +765,10 @@ button:disabled {
   font-weight: 600;
   letter-spacing: -0.01em;
   margin: 1.1em 0 0.55em;
+  /* 0.35.0 反馈①：标题第一行的行框高度（px）。--editor-size 是在 html 上设置的 px 绝对值，
+     乘本级字号倍率与行高倍数；药丸继承后 top = 它的 1/2 再 translateY(-50%) → 中心落在第一行行框中心。
+     不要用继承的 1lh：未注册的自定义属性在子元素使用处才解析，lh 会按药丸自己的小字号算（正是上一版的 bug）。 */
+  --sl-heading-line: calc(var(--editor-size, 17px) * 1.85 * 1.35);
 }
 
 .doc-body h2 {
@@ -772,6 +776,7 @@ button:disabled {
   line-height: 1.35;
   font-weight: 600;
   margin: 1.45em 0 0.5em;
+  --sl-heading-line: calc(var(--editor-size, 17px) * 1.32 * 1.35);
 }
 
 .doc-body h3 {
@@ -779,6 +784,7 @@ button:disabled {
   line-height: 1.4;
   font-weight: 600;
   margin: 1.3em 0 0.4em;
+  --sl-heading-line: calc(var(--editor-size, 17px) * 1.1 * 1.4);
 }
 
 /* 第 50 轮：h4 之前落 UA 默认，与 strong 完全同形（17 px / 700），标题不成阶梯 */
@@ -787,15 +793,32 @@ button:disabled {
   line-height: 1.45;
   font-weight: 600;
   margin: 1.15em 0 0.45em;
+  --sl-heading-line: calc(var(--editor-size, 17px) * 1.08 * 1.45);
 }
 
-/* issue #4：标题级别标记（H1–H6）与自动编号。都是 ProseMirror 装饰，不在文档里：
-   - 级别标记是 widget 里的绝对定位药丸，坐在标题左侧的缩进槽里（标题用 padding-left 让出槽位）；
-   - 编号是同一枚 widget 里的行内 span，排在标题文字前，看起来像前缀。
-   槽位宽 2.9rem，药丸宽 2.15rem，两者之间留 0.75rem 间隙。字号用 --text-xs，与全站小字一致。 */
+/* h5 / h6 沿用改前 UA 默认的字号倍率（0.83em / 0.67em）与继承的行高（1.95），显式写出让 --sl-heading-line 有据可依 */
+.doc-body h5 {
+  font-size: 0.83em;
+  line-height: 1.95;
+  --sl-heading-line: calc(var(--editor-size, 17px) * 0.83 * 1.95);
+}
+
+.doc-body h6 {
+  font-size: 0.67em;
+  line-height: 1.95;
+  --sl-heading-line: calc(var(--editor-size, 17px) * 0.67 * 1.95);
+}
+
+/* issue #4 + 0.35.0 反馈①：标题级别药丸（H1–H6）与自动编号。都是 ProseMirror 装饰，不在文档里：
+   - 不给标题加 padding：标题文字、行内编号与正文段落都从正文列同一条左边缘开始；
+   - 级别药丸 absolute 脱离文档流，right: calc(100% + var(--sl-heading-gap)) 挂在标题块左侧的页边空白，
+     不占列宽、不压标题文字；标题只加 position: relative 作为定位参照；
+   - 垂直：top 取标题第一行行框高度的一半（--sl-heading-line 在标题上按该级字号/行高算好），
+     再 translateY(-50%) 把药丸自身中心放到第一行中心；多行标题只对齐第一行；
+   - 默认 display:none；只有宽屏（≥1120px）且 App 实测左侧可用空间够（.sl-heading-gutter）才显示，
+     空间不足时不缩进、不覆盖，什么也不显示；打印 / 窄窗没有显示规则。 */
 .doc-body :is(h1, h2, h3, h4, h5, h6).sl-heading-leveled {
   position: relative;
-  padding-left: 2.9rem;
 }
 
 .doc-body .sl-heading-mark {
@@ -806,16 +829,15 @@ button:disabled {
 }
 
 .doc-body .sl-heading-level {
+  display: none;
   position: absolute;
-  left: 0;
-  /* 垂直居中在标题第一行的行框里（lh = 标题当前行高）；不支持 lh 的旧内核退回 0.35em */
-  top: 0.35em;
-  top: calc((1lh - 1.25rem) / 2);
-  display: inline-flex;
+  right: calc(100% + var(--sl-heading-gap, 6px));
+  top: calc(var(--sl-heading-line, 2.5em) / 2);
+  transform: translateY(-50%);
   align-items: center;
   justify-content: center;
   box-sizing: border-box;
-  min-width: 2.15rem;
+  width: 2.15rem; /* = headingGutter.ts 的 HEADING_PILL_WIDTH_REM；宽度固定，可用空间门才可精确计算 */
   height: 1.25rem;
   padding: 0 0.3rem;
   border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--line));
@@ -829,6 +851,12 @@ button:disabled {
   line-height: 1;
   letter-spacing: 0.02em;
   white-space: nowrap;
+}
+
+@media screen and (min-width: 1120px) {
+  .doc-layout.sl-heading-gutter .doc-body .sl-heading-level {
+    display: inline-flex;
+  }
 }
 
 .doc-body .sl-hnumber {
@@ -2129,6 +2157,61 @@ button:disabled {
 /* issue #4：标题编号模板不合法时的输入框描边（提示文字同时改口，不靠颜色单独传达） */
 .field input[aria-invalid='true'] {
   border-color: var(--danger);
+}
+
+/* 0.35.0 反馈②：设置里 H1–H6 六行编号格式（每行：级别 + 输入框，下一行：该级示例预览 / 非法提示）。
+   输入框 min-width:0 + 100% 宽，预览可换行，窄窗（480px）不横向溢出。 */
+.heading-template-rows {
+  display: grid;
+  gap: 8px;
+  margin: 6px 0 8px;
+}
+
+.heading-template-row {
+  display: grid;
+  grid-template-columns: 2rem minmax(0, 1fr);
+  column-gap: 8px;
+  row-gap: 2px;
+  align-items: center;
+}
+
+.field .heading-template-label {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--ink-soft);
+}
+
+.field input.heading-template-input {
+  width: 100%;
+  min-width: 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+}
+
+.field input.heading-template-input[aria-invalid='true'] {
+  border-color: var(--danger);
+}
+
+.field .heading-template-preview {
+  grid-column: 2;
+  margin: 0;
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  color: var(--ink-soft);
+  overflow-wrap: anywhere;
+}
+
+.field .heading-template-error {
+  grid-column: 2;
+  margin: 0;
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  color: var(--warn);
+  overflow-wrap: anywhere;
 }
 
 .dialog-actions {
@@ -3900,15 +3983,8 @@ button:disabled {
     display: none;
   }
 
-  /* issue #4：纸面不印编辑视图的级别药丸，也不为它留缩进槽；编号是读者要看的，行内保留。
-     与屏幕规则同权重（或更高），靠本块排在后面胜出；窄窗块里重复同样的取消规则。 */
-  .doc-body :is(h1, h2, h3, h4, h5, h6).sl-heading-leveled {
-    padding-left: 0;
-  }
-
-  .doc-body .sl-heading-level {
-    display: none;
-  }
+  /* 0.35.0 反馈①：纸面不印编辑视图的级别药丸——药丸默认 display:none，显示规则只在 @media screen 里；
+     这里不再需要取消 padding（标题本来就没有缩进槽）。行内编号 .sl-hnumber 是读者要看的，照常保留。 */
 
   .doc-body .tiptap-mathematics-render.sl-math-reveal > .katex {
     display: inline;
@@ -4437,15 +4513,8 @@ button:disabled {
     padding: 32px 20px 160px;
   }
 
-  /* issue #4：窄窗隐藏 H1–H6 级别标记、收回缩进槽，标题字号 / 行高 / 字重照旧；
-     自动编号若开着仍作为行内前缀显示（它属于阅读内容，不占页边）。 */
-  .doc-body :is(h1, h2, h3, h4, h5, h6).sl-heading-leveled {
-    padding-left: 0;
-  }
-
-  .doc-body .sl-heading-level {
-    display: none;
-  }
+  /* 0.35.0 反馈①：窄窗（≤1119px）不显示级别药丸（药丸的显示规则只在 @media screen and (min-width:1120px) 里）；
+     没有缩进槽要收回，标题字号 / 行高 / 字重照旧；行内编号照常显示在标题文字前。 */
 
   .margin-rail {
     display: none;
@@ -4576,18 +4645,6 @@ button:disabled {
     font-size: 13px;
     line-height: 1;
     cursor: pointer;
-  }
-}
-
-/* issue #4：宽窗里正文列被挤窄（整页放大 / 侧栏与右栏都拉宽）时，与窄窗一样收起级别药丸与缩进槽；
-   编号照旧行内显示。容器是 .doc-column（见其 container-type / container-name）。 */
-@container doc-column (max-width: 420px) {
-  .doc-body :is(h1, h2, h3, h4, h5, h6).sl-heading-leveled {
-    padding-left: 0;
-  }
-
-  .doc-body .sl-heading-level {
-    display: none;
   }
 }
 

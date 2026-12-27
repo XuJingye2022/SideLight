@@ -10,7 +10,14 @@ import {
 import { DEFAULT_USER_PROMPT } from '../lib/prompt.ts'
 import { nextRadioIndex, rovingTabIndex } from '../lib/radioGroup.ts'
 import { MAX_FONT_SIZE, MIN_FONT_SIZE, type Settings } from '../lib/settings.ts'
-import { DEFAULT_HEADING_TEMPLATE, MAX_HEADING_TEMPLATE_LENGTH, isValidHeadingTemplate } from '../lib/headingNumbers.ts'
+import {
+  DEFAULT_HEADING_TEMPLATES,
+  MAX_HEADING_TEMPLATE_LENGTH,
+  formatHeadingNumber,
+  isValidHeadingTemplate,
+  normalizeHeadingNumberTemplates,
+  type HeadingNumberTemplates,
+} from '../lib/headingNumbers.ts'
 import { BUILTIN_THEMES, type ThemeChoice } from '../lib/themes.ts'
 import { useDialogFocus } from './useDialogFocus.ts'
 
@@ -95,7 +102,16 @@ export function SettingsDialog({ open, settings, onSave, onClose, onShowShortcut
   }
 
   const selectedTheme = THEME_CHOICES.findIndex((choice) => choice.value === draft.theme)
-  const headingTemplateValid = isValidHeadingTemplate(draft.headingNumberTemplate)
+  // 六级模板：每行按自己的级别校验与预览（示例计数器每级都是 1：H1 `第1章`、H2 `第1.1节`…）
+  const headingTemplates = normalizeHeadingNumberTemplates(draft.headingNumberTemplates)
+  const headingExampleCounters = [1, 1, 1, 1, 1, 1]
+  const setHeadingTemplate = (index: number, value: string) => {
+    setDraft((current) => {
+      const next = [...current.headingNumberTemplates] as HeadingNumberTemplates
+      next[index] = value
+      return { ...current, headingNumberTemplates: next }
+    })
+  }
   // 改选与预览合成一条路径：键盘与鼠标走同一处，取消时 App 仍按已保存主题还原
   const chooseTheme = (value: ThemeChoice) => {
     update({ theme: value })
@@ -201,7 +217,7 @@ export function SettingsDialog({ open, settings, onSave, onClose, onShowShortcut
             <span>在标题左侧显示 H1–H6 级别标记</span>
           </label>
           <p className="field-hint">
-            标记只画在编辑视图的页边（缩进槽），不写进 Markdown。窄窗和打印时不显示标记，标题样式不变。
+            标记只画在编辑视图标题左侧的页边空白，不占正文列、不写进 Markdown。窄窗、缩放后或页边空间不足时自动隐藏（不缩进正文），打印不显示。
           </p>
 
           <label className="field field-check">
@@ -216,23 +232,55 @@ export function SettingsDialog({ open, settings, onSave, onClose, onShowShortcut
             按文档里的标题顺序计算，默认关。编号只出现在编辑视图、预览和 HTML 导出里，不改源 Markdown。
           </p>
 
-          <label className="field">
-            <span>编号模板</span>
-            <input
-              value={draft.headingNumberTemplate}
-              maxLength={MAX_HEADING_TEMPLATE_LENGTH}
-              spellCheck={false}
-              placeholder={DEFAULT_HEADING_TEMPLATE}
-              aria-invalid={!headingTemplateValid}
-              aria-describedby="heading-template-hint"
-              onChange={(event) => update({ headingNumberTemplate: event.target.value })}
-            />
+          <div className="field heading-template-field">
+            <span>各级编号格式（H1–H6 各自一条）</span>
+            <div className="heading-template-rows">
+              {[1, 2, 3, 4, 5, 6].map((level) => {
+                const value = draft.headingNumberTemplates[level - 1] ?? ''
+                const valid = isValidHeadingTemplate(value, { allowEmpty: true })
+                const example = formatHeadingNumber(headingExampleCounters, level, headingTemplates)
+                return (
+                  <div className="heading-template-row" key={level}>
+                    <label className="heading-template-label" htmlFor={`heading-template-${level}`}>
+                      H{level}
+                    </label>
+                    <input
+                      id={`heading-template-${level}`}
+                      className="heading-template-input"
+                      value={value}
+                      maxLength={MAX_HEADING_TEMPLATE_LENGTH}
+                      spellCheck={false}
+                      placeholder={DEFAULT_HEADING_TEMPLATES[level - 1]}
+                      aria-invalid={!valid}
+                      aria-describedby={`heading-template-preview-${level}${valid ? '' : ` heading-template-error-${level}`}`}
+                      onChange={(event) => setHeadingTemplate(level - 1, event.target.value)}
+                    />
+                    <span className="heading-template-preview" id={`heading-template-preview-${level}`}>
+                      示例：{example.length > 0 ? example : '（该级不显示编号）'}
+                    </span>
+                    {!valid && (
+                      <span className="heading-template-error" id={`heading-template-error-${level}`} role="alert">
+                        {`H${level} 模板不合法：需至少一个 {1}–{6} 占位符、不能用其它花括号、最多 ${MAX_HEADING_TEMPLATE_LENGTH} 个字符；保存时回退 H${level} 默认格式。`}
+                      </span>
+                    )}
+                  </div>
+                )
+              })}
+            </div>
+            <div className="dialog-inline">
+              <button
+                type="button"
+                onClick={() =>
+                  update({ headingNumberTemplates: [...DEFAULT_HEADING_TEMPLATES] as HeadingNumberTemplates })
+                }
+              >
+                恢复默认格式
+              </button>
+            </div>
             <span className="field-hint" id="heading-template-hint" role="status">
-              {headingTemplateValid
-                ? `用 {1}–{6} 代表各级编号，可加普通文字，最多 ${MAX_HEADING_TEMPLATE_LENGTH} 个字符。高于当前级别的占位符和多余的分隔符会自动省略；默认模板下 H1 显示 1，H2 显示 1.1。`
-                : `模板不合法：只能写 {1}–{6} 占位符和普通文字，至少一个占位符，最多 ${MAX_HEADING_TEMPLATE_LENGTH} 个字符。保存时会改回默认模板。`}
+              {'用 {1}–{6} 代表各级计数器；高于当前级别或值为 0 的占位符不输出，悬空分隔符自动清理。某级留空＝该级不显示编号，计数器仍递增（下级不跳号）。例如 H1 填「第{1}章」、H2 填「第{1}.{2}节」时显示「第1章」「第1.1节」。'}
             </span>
-          </label>
+          </div>
           <p className="field-hint">
             想把编号永久写进文字，用「文件 → 把标题编号写入正文」；那是单独一步，可撤销。
           </p>

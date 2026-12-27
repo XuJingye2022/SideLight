@@ -4,7 +4,7 @@ import katex from '../lib/katexLazy.ts'
 import { ensureKatex, isKatexReady, subscribe } from '../lib/katexLazy.ts'
 import { getAssetVersion, getResolvedAsset, isRelativeAsset, resolveAsset, subscribeResolved } from '../lib/assetResolve.ts'
 import { renderFootnotes, renderFrontmatter } from '../lib/export.ts'
-import { DEFAULT_HEADING_TEMPLATE, numberHeadings } from '../lib/headingNumbers.ts'
+import { DEFAULT_HEADING_TEMPLATES, numberHeadings } from '../lib/headingNumbers.ts'
 import { isTocMarkerText } from '../lib/toc.ts'
 
 type Props = {
@@ -18,8 +18,8 @@ type Props = {
   tocActive?: boolean
   /** issue #4：预览与 HTML 导出显示同一套标题编号（只改输出，不改正文 / Markdown） */
   headingNumbering?: boolean
-  /** issue #4：编号模板（非法值在 numberHeadings 里回退默认） */
-  headingTemplate?: string
+  /** issue #4：六级编号模板 H1–H6（空串 = 该级不显示编号；非法值逐级回退该级默认） */
+  headingTemplates?: readonly string[]
 }
 
 /**
@@ -58,12 +58,12 @@ function renderPreviewToc(doc: Document): void {
  * 只在正文 DOM 上插 `<span class="sl-hnumber">编号</span> `；脚注是另一个渲染函数的输出，不在这里，
  * 所以文末的「注释」标题不会被编号。顺序在 renderPreviewToc 之前：目录条目的文字自动带上编号。
  */
-function applyPreviewHeadingNumbers(doc: Document, template: string): void {
+function applyPreviewHeadingNumbers(doc: Document, templates: readonly string[]): void {
   const headings = [...doc.body.querySelectorAll<HTMLElement>('h1, h2, h3, h4, h5, h6')]
   if (headings.length === 0) return
   const numbers = numberHeadings(
     headings.map((heading) => Number(heading.tagName.slice(1))),
-    template,
+    templates,
   )
   headings.forEach((heading, index) => {
     const number = numbers[index] ?? ''
@@ -77,7 +77,12 @@ function applyPreviewHeadingNumbers(doc: Document, template: string): void {
 }
 
 /** 编辑器序列化出来的公式只有 latex，没有渲染结果；预览里补上 KaTeX */
-function renderMath(html: string, tocActive: boolean, headingNumbering: boolean, headingTemplate: string): string {
+function renderMath(
+  html: string,
+  tocActive: boolean,
+  headingNumbering: boolean,
+  headingTemplates: readonly string[],
+): string {
   const doc = new DOMParser().parseFromString(html, 'text/html')
   for (const element of doc.querySelectorAll('[data-type="inline-math"], [data-type="block-math"]')) {
     const latex = element.getAttribute('data-latex') ?? ''
@@ -93,7 +98,7 @@ function renderMath(html: string, tocActive: boolean, headingNumbering: boolean,
     const next = getResolvedAsset(img.getAttribute('src') ?? '')
     if (next) img.setAttribute('src', next)
   }
-  if (headingNumbering) applyPreviewHeadingNumbers(doc, headingTemplate)
+  if (headingNumbering) applyPreviewHeadingNumbers(doc, headingTemplates)
   if (tocActive) renderPreviewToc(doc)
   return doc.body.innerHTML
 }
@@ -108,7 +113,7 @@ export function PreviewPane({
   footnotes,
   tocActive = false,
   headingNumbering = false,
-  headingTemplate = DEFAULT_HEADING_TEMPLATE,
+  headingTemplates = DEFAULT_HEADING_TEMPLATES,
 }: Props) {
   const ready = useSyncExternalStore(subscribe, isKatexReady, () => false)
   // 图片解析版本号：源码模式下编辑器没有挂载，缓存不会自己热起来，只能预览自己发起解析
@@ -133,8 +138,8 @@ export function PreviewPane({
 
   const html = useMemo(() => {
     if (hasMath && !ready) return ''
-    return `${renderFrontmatter(frontmatter)}${renderMath(bodyHtml, tocActive, headingNumbering, headingTemplate)}${renderFootnotes(footnotes)}`
-  }, [bodyHtml, frontmatter, footnotes, hasMath, ready, assetVersion, tocActive, headingNumbering, headingTemplate])
+    return `${renderFrontmatter(frontmatter)}${renderMath(bodyHtml, tocActive, headingNumbering, headingTemplates)}${renderFootnotes(footnotes)}`
+  }, [bodyHtml, frontmatter, footnotes, hasMath, ready, assetVersion, tocActive, headingNumbering, headingTemplates])
 
   // 目录条目是 dangerouslySetInnerHTML 里的按钮：在根节点上用事件委托统一处理点击
   const onClick = (event: ReactMouseEvent<HTMLElement>) => {

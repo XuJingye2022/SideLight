@@ -809,6 +809,7 @@ test('两个宿主与页面使用同一组 workspace-* 固定消息（静态门�
   const types = [
     'workspace-open',
     'workspace-restore',
+    'workspace-restore-last',
     'workspace-list',
     'workspace-read',
     'workspace-write',
@@ -817,6 +818,7 @@ test('两个宿主与页面使用同一组 workspace-* 固定消息（静态门�
     'workspace-rename',
     'workspace-stat',
     'workspace-same',
+    'workspace-touch',
   ]
   for (const type of types) {
     assert.ok(cs.includes(`"${type}"`), `Windows 宿主缺 ${type}`)
@@ -827,8 +829,9 @@ test('两个宿主与页面使用同一组 workspace-* 固定消息（静态门�
   assert.ok(swift.includes('panel.canChooseDirectories = true'), 'macOS NSOpenPanel 不能选目录')
   assert.ok(swift.includes('destinationOfSymbolicLink'), 'macOS 缺符号链接检查')
   assert.ok(appSwift.includes(types.map((type) => `"${type}"`).join(', ')), 'macOS App.swift 没有把 workspace-* 接到 MacWorkspace.handle')
-  // 固定操作处理器不接收任何绝对路径字段：宿主只读 token 与相对路径名
-  for (const forbidden of ['["root"]', '["absolutePath"]', '["cwd"]']) {
+  // 固定操作处理器不接收任何绝对路径字段：宿主只读 token 与相对路径名。
+  // （宿主自己的 workspaces.json last 记录在宿主内部读写 root 字段，见行首的 last["root"]/row["root"]，不来自页面消息。）
+  for (const forbidden of ['["absolutePath"]', '["cwd"]', 'msg["root"]', 'body["root"]']) {
     assert.equal(cs.includes(forbidden), false, `Windows 宿主不应读取 ${forbidden}`)
     assert.equal(swift.includes(forbidden), false, `macOS 宿主不应读取 ${forbidden}`)
   }

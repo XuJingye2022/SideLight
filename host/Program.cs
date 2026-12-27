@@ -64,7 +64,8 @@ static class Program
     const int MaxGitMessageLength = 4096;
     static int gitBusy;
 
-    // 宿主工作区：页面只拿随机 token，根路径留在宿主。workspaces.json 只记最近 8 个 token → root。
+    // 宿主工作区：页面只拿随机 token，根路径留在宿主。workspaces.json 记最近 8 个 token → root，
+    // 另有一个独立的 last 记录（root/token/树内路径）；last 不参与 8 个 token 的淘汰，也不依赖页面 localStorage。
     const int MaxWorkspaceFileBytes = 24 * 1024 * 1024;
     const int MaxWorkspaceListEntries = 5000;
     const int MaxWorkspacePathLength = 1024;
@@ -72,6 +73,13 @@ static class Program
     static readonly Dictionary<string, string> workspaceRoots = new Dictionary<string, string>(StringComparer.Ordinal);
     static readonly List<string> workspaceOrder = new List<string>();
     static string workspacesPath;
+    class LastWorkspaceState
+    {
+        public string Root;
+        public string Token;
+        public string Path;
+    }
+    static LastWorkspaceState lastWorkspace;
 
     // 关窗三选一：await 页面 dirty 后问一次；closePending 防重入，5 s 无答案只保留窗口。
     static Form mainForm;
@@ -966,27 +974,69 @@ static class Program
     {
         workspaceRoots.Clear();
         workspaceOrder.Clear();
+        lastWorkspace = null;
         if (workspacesPath == null || !File.Exists(workspacesPath)) return;
         try
         {
             Dictionary<string, object> doc = json.Deserialize<Dictionary<string, object>>(File.ReadAllText(workspacesPath, Encoding.UTF8));
+            if (doc == null) return;
             object itemsObj;
-            if (doc == null || !doc.TryGetValue("items", out itemsObj)) return;
-            object[] items = itemsObj as object[];
-            if (items == null) return;
-            foreach (object raw in items)
+            if (doc.TryGetValue("items", out itemsObj))
             {
-                Dictionary<string, object> row = raw as Dictionary<string, object>;
-                if (row == null) continue;
-                string token = row.ContainsKey("token") ? Convert.ToString(row["token"]) : null;
-                string path = row.ContainsKey("path") ? Convert.ToString(row["path"]) : null;
-                if (!IsValidWorkspaceToken(token) || string.IsNullOrEmpty(path) || workspaceRoots.ContainsKey(token)) continue;
-                if (workspaceOrder.Count >= MaxWorkspaceRemembered) break;
-                workspaceRoots[token] = path;
-                workspaceOrder.Add(token);
+                // 注意：JavaScriptSerializer.Deserialize<Dictionary<string, object>> 把 JSON 数组反序列化成
+                // ArrayList（不是 object[]）；旧代码只认 object[]，导致重启后最近 token 一个都读不回来。
+                System.Collections.IList items = itemsObj as System.Collections.IList;
+                if (items != null)
+                {
+                    foreach (object raw in items)
+                    {
+                        Dictionary<string, object> row = raw as Dictionary<string, object>;
+                        if (row == null) continue;
+                        string token = row.ContainsKey("token") ? Convert.ToString(row["token"]) : null;
+                        string path = row.ContainsKey("path") ? Convert.ToString(row["path"]) : null;
+                        if (!IsValidWorkspaceToken(token) || string.IsNullOrEmpty(path) || workspaceRoots.ContainsKey(token)) continue;
+                        if (workspaceOrder.Count >= MaxWorkspaceRemembered) break;
+                        workspaceRoots[token] = path;
+                        workspaceOrder.Add(token);
+                    }
+                }
+            }
+            // last 独立读取并做语法校验；坏掉的 last 只忽略它自己，不拖垮上面已经读出的 token 表。
+            object lastObj;
+            if (doc.TryGetValue("last", out lastObj))
+            {
+                Dictionary<string, object> row = lastObj as Dictionary<string, object>;
+                if (row != null)
+                {
+                    string token = row.ContainsKey("token") ? Convert.ToString(row["token"]) : null;
+                    string root = row.ContainsKey("root") ? Convert.ToString(row["root"]) : null;
+                    string path = row.ContainsKey("path") ? Convert.ToString(row["path"]) : "";
+                    if (path == null) path = "";
+                    try
+                    {
+                        if (!IsValidWorkspaceToken(token) || string.IsNullOrEmpty(root) || !Path.IsPathRooted(root)) throw new ArgumentException("last");
+                        root = NormalizeWorkspaceRoot(root);
+                        if (string.IsNullOrEmpty(root) || !Path.IsPathRooted(root)) throw new ArgumentException("last");
+                        if (ValidateWorkspaceRelativePath(path, true) != null) path = "";
+                        LastWorkspaceState restored = new LastWorkspaceState();
+                        restored.Root = root;
+                        restored.Token = token;
+                        restored.Path = path;
+                        lastWorkspace = restored;
+                        // 即使 last 不在 items 里（或旧版截断），也补回内存表，token 立即可用。
+                        workspaceRoots[token] = root;
+                    }
+                    catch (Exception ex) { Log("workspace last ignored " + ex.GetType().Name); }
+                }
             }
         }
-        catch (Exception ex) { Log("workspace state load failed " + ex.GetType().Name); }
+        catch (Exception ex)
+        {
+            workspaceRoots.Clear();
+            workspaceOrder.Clear();
+            lastWorkspace = null;
+            Log("workspace state load failed " + ex.GetType().Name);
+        }
     }
 
     static void SaveWorkspaces()
@@ -1007,9 +1057,53 @@ static class Program
             Dictionary<string, object> doc = new Dictionary<string, object>();
             doc["v"] = 1;
             doc["items"] = items;
-            File.WriteAllText(workspacesPath, json.Serialize(doc), new UTF8Encoding(false));
+            if (lastWorkspace != null && IsValidWorkspaceToken(lastWorkspace.Token) && !string.IsNullOrEmpty(lastWorkspace.Root))
+            {
+                Dictionary<string, object> last = new Dictionary<string, object>();
+                last["root"] = lastWorkspace.Root;
+                last["token"] = lastWorkspace.Token;
+                last["path"] = lastWorkspace.Path ?? "";
+                doc["last"] = last;
+            }
+            // 同目录临时文件 + 原子替换：写到一半断电/崩溃不会留下半截 workspaces.json。
+            WorkspaceAtomicWrite(workspacesPath, new UTF8Encoding(false).GetBytes(json.Serialize(doc)));
         }
         catch (Exception ex) { Log("workspace state save failed " + ex.GetType().Name); }
+    }
+
+    // workspace-open 成功：登记最近 token，并把 last 设为这个根（path 为空），一次落盘。
+    static string RegisterOpenedWorkspace(string root)
+    {
+        string token = NewWorkspaceToken();
+        RememberWorkspace(token, root);
+        LastWorkspaceState opened = new LastWorkspaceState();
+        opened.Root = root;
+        opened.Token = token;
+        opened.Path = "";
+        lastWorkspace = opened;
+        SaveWorkspaces();
+        return token;
+    }
+
+    // workspace-restore-last：不需要 token。目录被移走/删除时清失效 last（先落盘再回包），保留正文由页面处理。
+    static Dictionary<string, object> RestoreLastWorkspace(string id, string type)
+    {
+        LastWorkspaceState last = lastWorkspace;
+        if (last == null || !IsValidWorkspaceToken(last.Token) || string.IsNullOrEmpty(last.Root))
+            return WorkspaceReply(id, type, "NO_LAST_WORKSPACE");
+        if (!Directory.Exists(last.Root))
+        {
+            lastWorkspace = null;
+            SaveWorkspaces();
+            Log("last workspace gone");
+            return WorkspaceReply(id, type, "WORKSPACE_GONE");
+        }
+        RememberWorkspace(last.Token, last.Root);
+        Dictionary<string, object> restored = WorkspaceReply(id, type, null);
+        restored["token"] = last.Token;
+        restored["name"] = WorkspaceDisplayName(last.Root);
+        restored["path"] = last.Path ?? "";
+        return restored;
     }
 
     // 供 --workspace-selftest 直接调：用固定 token 指向调用方给的临时目录（不经过选择器）。
@@ -1145,11 +1239,16 @@ static class Program
         workspaceOrder.Insert(0, token);
         while (workspaceOrder.Count > MaxWorkspaceRemembered)
         {
-            string drop = workspaceOrder[workspaceOrder.Count - 1];
-            workspaceOrder.RemoveAt(workspaceOrder.Count - 1);
-            workspaceRoots.Remove(drop);
+            // last token 不参与淘汰：从末尾找一个不是 last 的 token 丢弃。
+            int dropIndex = workspaceOrder.Count - 1;
+            while (dropIndex >= 0 && lastWorkspace != null && workspaceOrder[dropIndex] == lastWorkspace.Token) dropIndex -= 1;
+            if (dropIndex < 0) break;
+            string drop = workspaceOrder[dropIndex];
+            workspaceOrder.RemoveAt(dropIndex);
+            if (lastWorkspace == null || lastWorkspace.Token != drop) workspaceRoots.Remove(drop);
         }
-        SaveWorkspaces();
+        // last 即使不在最近 8 项里，也保留在内存表里，token 随时可用。
+        if (lastWorkspace != null && !workspaceRoots.ContainsKey(lastWorkspace.Token)) workspaceRoots[lastWorkspace.Token] = lastWorkspace.Root;
     }
 
     static void HandleWorkspaceMessage(CoreWebView2 page, string type, Dictionary<string, object> msg)
@@ -1174,14 +1273,17 @@ static class Program
                     }
                     else
                     {
-                        string token = NewWorkspaceToken();
-                        RememberWorkspace(token, root);
+                        string token = RegisterOpenedWorkspace(root);
                         reply = WorkspaceReply(id, type, null);
                         reply["token"] = token;
                         reply["name"] = WorkspaceDisplayName(root);
                         Log("workspace opened");
                     }
                 }
+            }
+            else if (type == "workspace-restore-last")
+            {
+                reply = RestoreLastWorkspace(id, type);
             }
             else
             {
@@ -1214,6 +1316,22 @@ static class Program
 
     static Dictionary<string, object> ExecuteWorkspaceOperation(string type, string id, string token, string root, Dictionary<string, object> msg)
     {
+        if (type == "workspace-touch")
+        {
+            if (!WorkspaceHasString(msg, "path")) return WorkspaceReply(id, type, "BAD_REQUEST");
+            string full;
+            string pathErr = ResolveWorkspacePath(root, msg["path"], out full, true);
+            if (pathErr != null) return WorkspaceReply(id, type, pathErr);
+            string rel = (string)msg["path"];
+            RememberWorkspace(token, root);
+            LastWorkspaceState touched = new LastWorkspaceState();
+            touched.Root = root;
+            touched.Token = token;
+            touched.Path = rel;
+            lastWorkspace = touched;
+            SaveWorkspaces();
+            return WorkspaceReply(id, type, null);
+        }
         if (type == "workspace-restore")
         {
             if (!Directory.Exists(root)) return WorkspaceReply(id, type, "WORKSPACE_GONE");
@@ -1783,6 +1901,180 @@ static class Program
                 check("junction 递归删除 → SYMLINK", expectError(op("workspace-delete", WsFields("path", "链接 点", "recursive", true)), "SYMLINK"), "");
                 check("junction 外部文件未被改动", File.Exists(Path.Combine(outside, "secret.txt")) && !File.Exists(Path.Combine(outside, "new.txt")), "");
                 try { Directory.Delete(linkPath, false); } catch (Exception) { }
+            }
+
+            // ---------- 上次工作区（last）持久化自测：独立临时 state 目录，不碰用户真实状态 ----------
+            // 放在调用方给的 selftest 临时目录旁边（与 junction 夹具同一父目录），不往系统 TEMP 写。
+            string stateTestDir = Path.Combine(Path.GetDirectoryName(rootFull), "sidelight-ws-state-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(stateTestDir);
+            tempCleanup.Add(stateTestDir);
+            string previousWorkspacesPath = workspacesPath;
+            workspacesPath = Path.Combine(stateTestDir, "workspaces.json");
+            try
+            {
+                Func<string, string, Dictionary<string, object>, Dictionary<string, object>> runTokenOp = delegate(string opType, string opToken, Dictionary<string, object> fields)
+                {
+                    string opRoot;
+                    if (opToken == null || !workspaceRoots.TryGetValue(opToken, out opRoot)) return WorkspaceReply("selftest", opType, "BAD_TOKEN");
+                    return ExecuteWorkspaceOperation(opType, "selftest", opToken, opRoot, fields);
+                };
+                Func<string, bool> isGoneReply = delegate(string detail)
+                {
+                    return detail == "WORKSPACE_GONE";
+                };
+
+                workspaceRoots.Clear();
+                workspaceOrder.Clear();
+                lastWorkspace = null;
+                LoadWorkspaces();
+                Dictionary<string, object> lastReply = RestoreLastWorkspace("selftest", "workspace-restore-last");
+                check("last 空：无记录 → NO_LAST_WORKSPACE", expectError(lastReply, "NO_LAST_WORKSPACE"), errorOf(lastReply));
+
+                // 模拟 workspace-open 成功：新 token + last={root, token, path:""} 并落盘
+                string openRoot = Path.Combine(stateTestDir, "打开 工作区");
+                Directory.CreateDirectory(openRoot);
+                string openRootFull = NormalizeWorkspaceRoot(openRoot);
+                string openToken = RegisterOpenedWorkspace(openRootFull);
+                string savedState = File.Exists(workspacesPath) ? File.ReadAllText(workspacesPath, Encoding.UTF8) : "";
+                check("open 设置 last（root/token/path 空）并写 workspaces.json", lastWorkspace != null && lastWorkspace.Token == openToken && lastWorkspace.Root == openRootFull && lastWorkspace.Path == "" && savedState.Contains("\"last\""), savedState.Length.ToString());
+                check("open 后 token 在内存表且 workspace-restore 可用", workspaceRoots.ContainsKey(openToken) && okOf(ExecuteWorkspaceOperation("workspace-restore", "selftest", openToken, workspaceRoots[openToken], WsFields())), "");
+                lastReply = RestoreLastWorkspace("selftest", "workspace-restore-last");
+                check("open 后立即 restore-last 返回 token/name/path", okOf(lastReply) && Convert.ToString(lastReply["token"]) == openToken && Convert.ToString(lastReply["path"]) == "" && Convert.ToString(lastReply["name"]) == WorkspaceDisplayName(openRootFull), errorOf(lastReply));
+
+                // 重启模拟：清空内存，只从 workspaces.json 重新 LoadWorkspaces
+                workspaceRoots.Clear();
+                workspaceOrder.Clear();
+                lastWorkspace = null;
+                LoadWorkspaces();
+                lastReply = RestoreLastWorkspace("selftest", "workspace-restore-last");
+                check("重启（重新 LoadWorkspaces）后 last 可恢复且 path 仍为空", okOf(lastReply) && Convert.ToString(lastReply["token"]) == openToken && Convert.ToString(lastReply["path"]) == "" && Convert.ToString(lastReply["name"]) == WorkspaceDisplayName(openRootFull), errorOf(lastReply));
+                check("重启后 last token 已补回内存表并可 list", okOf(runTokenOp("workspace-list", openToken, WsFields("path", ""))), "");
+
+                // workspace-touch：更新 last.path 并持久化
+                Dictionary<string, object> touchReply = runTokenOp("workspace-touch", openToken, WsFields("token", openToken, "path", "中文 目录/笔记.md"));
+                check("touch 合法相对路径成功并更新 last.path", okOf(touchReply) && lastWorkspace != null && lastWorkspace.Path == "中文 目录/笔记.md" && lastWorkspace.Token == openToken, errorOf(touchReply));
+                workspaceRoots.Clear();
+                workspaceOrder.Clear();
+                lastWorkspace = null;
+                LoadWorkspaces();
+                lastReply = RestoreLastWorkspace("selftest", "workspace-restore-last");
+                check("touch path 重启后仍返回", okOf(lastReply) && Convert.ToString(lastReply["token"]) == openToken && Convert.ToString(lastReply["path"]) == "中文 目录/笔记.md", errorOf(lastReply));
+
+                // 非法 path 全部拒绝，且 last 不被改动
+                string[] badTouchPaths = new string[] { "../escape.md", "a/../../escape.md", "C:/evil.md", "/abs.md", "a\\b.md", "a//b.md", "CON", "bad.", "a/", "a/./b.md" };
+                bool touchRejected = true;
+                foreach (string badTouch in badTouchPaths)
+                {
+                    if (!expectError(runTokenOp("workspace-touch", openToken, WsFields("token", openToken, "path", badTouch)), "INVALID_PATH")) touchRejected = false;
+                }
+                check("touch 非法 path 全部 INVALID_PATH 且 last 不变", touchRejected && lastWorkspace != null && lastWorkspace.Path == "中文 目录/笔记.md" && lastWorkspace.Token == openToken, lastWorkspace == null ? "last=null" : lastWorkspace.Path);
+                check("touch 缺 path → BAD_REQUEST", expectError(runTokenOp("workspace-touch", openToken, WsFields("token", openToken)), "BAD_REQUEST") && lastWorkspace != null && lastWorkspace.Path == "中文 目录/笔记.md", "");
+                string badToken = new string('b', 64);
+                check("touch 未知 token → BAD_TOKEN 且不进 last", expectError(runTokenOp("workspace-touch", badToken, WsFields("token", badToken, "path", "x.md")), "BAD_TOKEN") && lastWorkspace != null && lastWorkspace.Token == openToken && lastWorkspace.Path == "中文 目录/笔记.md", "");
+                check("touch 非字符串 path → BAD_REQUEST", expectError(runTokenOp("workspace-touch", openToken, WsFields("token", openToken, "path", 12)), "BAD_REQUEST") && lastWorkspace != null && lastWorkspace.Path == "中文 目录/笔记.md", "");
+                Dictionary<string, object> missingStat = runTokenOp("workspace-stat", openToken, WsFields("path", "不存在.md"));
+                check("失败的 workspace 操作（NOT_FOUND）不清 last", expectError(missingStat, "NOT_FOUND") && lastWorkspace != null && lastWorkspace.Path == "中文 目录/笔记.md", errorOf(missingStat));
+                touchReply = runTokenOp("workspace-touch", openToken, WsFields("token", openToken, "path", ""));
+                check("touch 空 path 允许（打开文件夹场景）", okOf(touchReply) && lastWorkspace != null && lastWorkspace.Path == "", errorOf(touchReply));
+                check("touch 恢复笔记路径供后续断言", okOf(runTokenOp("workspace-touch", openToken, WsFields("token", openToken, "path", "中文 目录/笔记.md"))), "");
+
+                // 连续打开 10 个新工作区：每个 open 都成为新的 last；最近 8 个 token 之外淘汰，但最后一个 last 绝不丢
+                List<string> manyTokens = new List<string>();
+                for (int openIndex = 0; openIndex < 10; openIndex += 1)
+                {
+                    string manyRoot = Path.Combine(stateTestDir, "批量 " + openIndex);
+                    Directory.CreateDirectory(manyRoot);
+                    manyTokens.Add(RegisterOpenedWorkspace(NormalizeWorkspaceRoot(manyRoot)));
+                }
+                string newestToken = manyTokens[manyTokens.Count - 1];
+                check("连续 open 10 个工作区后 last 是最后一个且未丢", lastWorkspace != null && lastWorkspace.Token == newestToken && workspaceRoots.ContainsKey(newestToken) && workspaceOrder.Count == MaxWorkspaceRemembered, "");
+                workspaceRoots.Clear();
+                workspaceOrder.Clear();
+                lastWorkspace = null;
+                LoadWorkspaces();
+                lastReply = RestoreLastWorkspace("selftest", "workspace-restore-last");
+                check("10 个 token 后重启 last 仍可恢复", okOf(lastReply) && Convert.ToString(lastReply["token"]) == newestToken, errorOf(lastReply));
+
+                // 钉住 last：把 last.path 改到当前 last（newestToken），再用 RememberWorkspace 加入 9 个更新的 token（不改 last）；last 不得被 8 项上限淘汰
+                check("touch 当前 last 工作区写入 path", okOf(runTokenOp("workspace-touch", newestToken, WsFields("token", newestToken, "path", "钉住.md"))) && lastWorkspace != null && lastWorkspace.Token == newestToken && lastWorkspace.Path == "钉住.md", "");
+                List<string> pinTokens = new List<string>();
+                for (int pinIndex = 0; pinIndex < 9; pinIndex += 1)
+                {
+                    string pinRoot = Path.Combine(stateTestDir, "钉住 之后 " + pinIndex);
+                    Directory.CreateDirectory(pinRoot);
+                    string pinToken = NewWorkspaceToken();
+                    RememberWorkspace(pinToken, NormalizeWorkspaceRoot(pinRoot));
+                    pinTokens.Add(pinToken);
+                }
+                SaveWorkspaces();
+                bool oldEvicted = false;
+                foreach (string manyToken in manyTokens)
+                {
+                    if (manyToken != newestToken && !workspaceRoots.ContainsKey(manyToken)) oldEvicted = true;
+                }
+                check("8+ token 淘汰后 last token 仍在内存表（last 未被清理）", workspaceRoots.ContainsKey(newestToken) && lastWorkspace != null && lastWorkspace.Token == newestToken && lastWorkspace.Path == "钉住.md", "");
+                check("普通 token 仍按 8 项上限淘汰", oldEvicted && workspaceOrder.Count == MaxWorkspaceRemembered && !workspaceRoots.ContainsKey(manyTokens[0]), workspaceOrder.Count.ToString());
+                workspaceRoots.Clear();
+                workspaceOrder.Clear();
+                lastWorkspace = null;
+                LoadWorkspaces();
+                lastReply = RestoreLastWorkspace("selftest", "workspace-restore-last");
+                check("淘汰后重启仍能恢复被钉住的 last token/path", okOf(lastReply) && Convert.ToString(lastReply["token"]) == newestToken && Convert.ToString(lastReply["path"]) == "钉住.md", errorOf(lastReply));
+                Dictionary<string, object> oldRestore = runTokenOp("workspace-restore", pinTokens[pinTokens.Count - 1], WsFields());
+                check("旧 workspace-restore 消息对仍在表里的 token 仍工作", okOf(oldRestore) && Convert.ToString(oldRestore["token"]) == pinTokens[pinTokens.Count - 1], errorOf(oldRestore));
+                check("已淘汰的普通 token 按原行为返回 BAD_TOKEN", expectError(runTokenOp("workspace-restore", manyTokens[0], WsFields()), "BAD_TOKEN"), "");
+
+                // 目录被删除：restore-last → WORKSPACE_GONE，并清失效 last（持久化）
+                string goneRoot = Path.Combine(stateTestDir, "将被删除");
+                Directory.CreateDirectory(goneRoot);
+                string goneRootFull = NormalizeWorkspaceRoot(goneRoot);
+                string goneToken = RegisterOpenedWorkspace(goneRootFull);
+                check("目录删除前 last 指向该工作区", lastWorkspace != null && lastWorkspace.Token == goneToken && Directory.Exists(goneRoot), "");
+                Directory.Delete(goneRoot, true);
+                Dictionary<string, object> goneReply = RestoreLastWorkspace("selftest", "workspace-restore-last");
+                check("目录不存在 → WORKSPACE_GONE 且清 last", expectError(goneReply, "WORKSPACE_GONE") && isGoneReply(errorOf(goneReply)) && lastWorkspace == null, errorOf(goneReply));
+                workspaceRoots.Clear();
+                workspaceOrder.Clear();
+                lastWorkspace = null;
+                LoadWorkspaces();
+                check("WORKSPACE_GONE 已落盘：重启后 NO_LAST_WORKSPACE", expectError(RestoreLastWorkspace("selftest", "workspace-restore-last"), "NO_LAST_WORKSPACE") && lastWorkspace == null, "");
+                check("workspace-restore 旧语义不变：目录不在仍回 WORKSPACE_GONE", expectError(ExecuteWorkspaceOperation("workspace-restore", "selftest", goneToken, goneRootFull, WsFields()), "WORKSPACE_GONE"), "");
+
+                // workspaces.json 损坏容错
+                File.WriteAllText(workspacesPath, "{坏掉的 json", new UTF8Encoding(false));
+                workspaceRoots.Clear();
+                workspaceOrder.Clear();
+                lastWorkspace = null;
+                bool corruptLoaded = true;
+                try { LoadWorkspaces(); } catch (Exception) { corruptLoaded = false; }
+                check("workspaces.json 损坏：LoadWorkspaces 不抛、表清空、restore-last → NO_LAST_WORKSPACE", corruptLoaded && lastWorkspace == null && workspaceRoots.Count == 0 && expectError(RestoreLastWorkspace("selftest", "workspace-restore-last"), "NO_LAST_WORKSPACE"), "");
+                string recoverRoot = Path.Combine(stateTestDir, "损坏 后恢复");
+                Directory.CreateDirectory(recoverRoot);
+                string recoverRootFull = NormalizeWorkspaceRoot(recoverRoot);
+                string recoverToken = RegisterOpenedWorkspace(recoverRootFull);
+                workspaceRoots.Clear();
+                workspaceOrder.Clear();
+                lastWorkspace = null;
+                LoadWorkspaces();
+                lastReply = RestoreLastWorkspace("selftest", "workspace-restore-last");
+                check("损坏后重新 open 写回有效 JSON 并可重启恢复", okOf(lastReply) && Convert.ToString(lastReply["token"]) == recoverToken, errorOf(lastReply));
+
+                // 旧格式（只有 items、没有 last）：旧 token 仍可用，last 为空
+                string legacyState = "{\"v\":1,\"items\":[{\"token\":\"" + recoverToken + "\",\"path\":" + json.Serialize(recoverRootFull) + "}]}";
+                File.WriteAllText(workspacesPath, legacyState, new UTF8Encoding(false));
+                workspaceRoots.Clear();
+                workspaceOrder.Clear();
+                lastWorkspace = null;
+                LoadWorkspaces();
+                Dictionary<string, object> legacyRestore = runTokenOp("workspace-restore", recoverToken, WsFields());
+                check("旧格式 workspaces.json 兼容：旧 token 可 restore，last 为空", okOf(legacyRestore) && workspaceRoots.ContainsKey(recoverToken) && lastWorkspace == null && expectError(RestoreLastWorkspace("selftest", "workspace-restore-last"), "NO_LAST_WORKSPACE"), errorOf(legacyRestore));
+            }
+            finally
+            {
+                workspacesPath = previousWorkspacesPath;
+                workspaceRoots.Clear();
+                workspaceOrder.Clear();
+                lastWorkspace = null;
             }
             // 根下最终不应有临时文件残留
             string[] leftovers = Directory.GetFiles(rootFull, ".sidelight-tmp-*", SearchOption.AllDirectories);
@@ -4332,7 +4624,7 @@ static class Program
             Dictionary<string, object> root = json.Deserialize<Dictionary<string, object>>(raw);
             if (root == null) throw new InvalidOperationException("empty");
             recentSeq = Long(root, "seq");
-            object[] items = root.ContainsKey("items") ? root["items"] as object[] : null;
+            System.Collections.IList items = root.ContainsKey("items") ? root["items"] as System.Collections.IList : null;
             if (items != null)
             {
                 foreach (object entry in items)

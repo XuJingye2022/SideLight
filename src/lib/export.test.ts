@@ -354,23 +354,26 @@ test('导出样式漂移门：底色与 sup/sub 五项逐项读 src/styles.css �
   }
 })
 
-/* ---------- issue #4：标题自动编号只加在导出输出上（导航、正文、样式） ---------- */
+/* ---------- issue #4 + 0.35.0 反馈②：标题自动编号只加在导出输出上（逐级模板；导航、正文、样式） ---------- */
 
-test('导出目录：带 headingTemplate 时条目文字前缀同一套编号（嵌套标题也占编号）', () => {
+const SIX = (template: string) => [template, template, template, template, template, template]
+const ZH_TEMPLATES = ['第{1}章', '第{1}.{2}节', '第{1}.{2}.{3}节', '{1}.{2}.{3}.{4}', '{1}.{2}.{3}.{4}.{5}', '{1}.{2}.{3}.{4}.{5}.{6}']
+
+test('导出目录：带 headingTemplates 时条目文字前缀同一套逐级编号（嵌套标题也占编号）', () => {
   const doc = tocSchema.node('doc', null, [
     tocHeading(1, '一'),
     tocSchema.node('blockquote', null, [tocHeading(2, '引用里的标题')]),
     tocHeading(2, '二'),
     tocPara('[TOC]'),
   ])
-  const toc = buildExportToc(doc, null, { headingTemplate: '{1}.{2}.{3}' })
+  const toc = buildExportToc(doc, null, { headingTemplates: ['{1}', '{1}.{2}', '{1}.{2}.{3}', '{1}.{2}.{3}.{4}', '{1}.{2}.{3}.{4}.{5}', '{1}.{2}.{3}.{4}.{5}.{6}'] })
   assert.ok(toc)
   // 顶层条目只有两个；引用里的 H2 先占了 1.1，所以顶层「二」是 1.2
   assert.deepEqual(toc.ids, ['sl-toc-0', 'sl-toc-1'])
   assert.ok(toc.nav.includes('href="#sl-toc-0">1 一</a>'), toc.nav)
   assert.ok(toc.nav.includes('href="#sl-toc-1">1.2 二</a>'), toc.nav)
   assert.ok(!toc.nav.includes('引用里的标题'))
-  // 不传 headingTemplate：目录与旧行为逐字节一致，没有编号
+  // 不传 headingTemplates：目录与旧行为逐字节一致，没有编号
   const plain = buildExportToc(doc, null)
   assert.ok(plain)
   assert.ok(plain.nav.includes('href="#sl-toc-0">一</a>'))
@@ -378,24 +381,43 @@ test('导出目录：带 headingTemplate 时条目文字前缀同一套编号（
   assert.equal(plain.nav.includes('1.2'), false)
 })
 
-test('导出目录：自定义模板与非法模板（回退默认）', () => {
+test('导出目录：逐级独立模板（第1章 / 第1.1节 / 第1.1.1节），留空的一级无前缀但下级不跳号', () => {
+  const doc = tocSchema.node('doc', null, [tocHeading(1, '甲'), tocHeading(2, '乙'), tocHeading(3, '丙'), tocHeading(2, '丁'), tocPara('[TOC]')])
+  const zh = buildExportToc(doc, null, { headingTemplates: ZH_TEMPLATES })
+  assert.ok(zh)
+  assert.ok(zh.nav.includes('href="#sl-toc-0">第1章 甲</a>'), zh.nav)
+  assert.ok(zh.nav.includes('href="#sl-toc-1">第1.1节 乙</a>'), zh.nav)
+  assert.ok(zh.nav.includes('href="#sl-toc-2">第1.1.1节 丙</a>'), zh.nav)
+  assert.ok(zh.nav.includes('href="#sl-toc-3">第1.2节 丁</a>'), zh.nav)
+
+  const h2Empty = ['{1}', '', '{1}.{2}.{3}', '{1}.{2}.{3}.{4}', '{1}.{2}.{3}.{4}.{5}', '{1}.{2}.{3}.{4}.{5}.{6}']
+  const gap = buildExportToc(doc, null, { headingTemplates: h2Empty })
+  assert.ok(gap)
+  assert.ok(gap.nav.includes('href="#sl-toc-0">1 甲</a>'), gap.nav)
+  assert.ok(gap.nav.includes('href="#sl-toc-1">乙</a>'), 'H2 留空：目录条目无编号前缀')
+  assert.ok(gap.nav.includes('href="#sl-toc-2">1.1.1 丙</a>'), 'H3 仍是 1.1.1（H2 的计数不因留空而跳号）')
+  assert.ok(gap.nav.includes('href="#sl-toc-3">丁</a>'), gap.nav)
+})
+
+test('导出目录：自定义逐级模板与非法项回退该级默认', () => {
   const doc = tocSchema.node('doc', null, [tocHeading(1, '甲'), tocHeading(2, '乙'), tocPara('[TOC]')])
-  const custom = buildExportToc(doc, null, { headingTemplate: '{1}-{2}' })
+  const custom = buildExportToc(doc, null, { headingTemplates: SIX('{1}-{2}') })
   assert.ok(custom)
+  assert.ok(custom.nav.includes('href="#sl-toc-0">1 甲</a>'), custom.nav)
   assert.ok(custom.nav.includes('href="#sl-toc-1">1-1 乙</a>'), custom.nav)
-  const fallback = buildExportToc(doc, null, { headingTemplate: '{9}' })
+  const fallback = buildExportToc(doc, null, { headingTemplates: ['{9}', '{1}.{2}', '{1}', '{1}', '{1}', '{1}'] })
   assert.ok(fallback)
   assert.ok(fallback.nav.includes('href="#sl-toc-0">1 甲</a>'), fallback.nav)
   assert.ok(fallback.nav.includes('href="#sl-toc-1">1.1 乙</a>'), fallback.nav)
 })
 
-test('HTML 导出带 headingTemplate：正文标题前插入 sl-hnumber span，脚注里的「注释」标题不编号', () => {
+test('HTML 导出带 headingTemplates：正文标题前插入 sl-hnumber span，脚注里的「注释」标题不编号', () => {
   const bodyHtml =
     '<h1>一</h1><blockquote><h2>引用里的标题</h2></blockquote><h2 id="sl-toc-0">二</h2><p>正文 <code># 不是标题</code></p>'
   const html = buildHtmlDocument({
     title: '编号.md',
     bodyHtml,
-    headingTemplate: '{1}.{2}.{3}',
+    headingTemplates: ['{1}', '{1}.{2}', '{1}.{2}.{3}', '{1}.{2}.{3}.{4}', '{1}.{2}.{3}.{4}.{5}', '{1}.{2}.{3}.{4}.{5}.{6}'],
     footnotes: '[^1]: 注释内容',
   })
   assert.ok(html.includes('<h1><span class="sl-hnumber">1</span> 一</h1>'), 'H1 得 1')
@@ -413,7 +435,7 @@ test('HTML 导出带 headingTemplate：正文标题前插入 sl-hnumber span，�
   assert.equal(foot.includes('sl-hnumber'), false)
 })
 
-test('HTML 导出不传 headingTemplate：正文不插编号 span（旧行为 / 默认关）', () => {
+test('HTML 导出不传 headingTemplates：正文不插编号 span（旧行为 / 默认关）', () => {
   const html = buildHtmlDocument({ title: '普通.md', bodyHtml: '<h1>一</h1><h2>二</h2>' })
   assert.ok(html.includes('<h1>一</h1><h2>二</h2>'))
   assert.equal(html.includes('class="sl-hnumber"'), false)
@@ -422,11 +444,33 @@ test('HTML 导出不传 headingTemplate：正文不插编号 span（旧行为 / 
   assert.equal(html.includes('<span class="sl-hnumber">1</span>'), false)
 })
 
-test('HTML 导出带 headingTemplate：自定义模板、非法模板回退默认、模板文字转义', () => {
+test('HTML 导出逐级模板：第1章 / 第1.1节 / 第1.1.1节；留空的 H2 标题原样、其余照常编号', () => {
+  const html = buildHtmlDocument({
+    title: '逐级.md',
+    bodyHtml: '<h1>甲</h1><h2>乙</h2><h3>丙</h3><h2>丁</h2><h3>戊</h3>',
+    headingTemplates: ZH_TEMPLATES,
+  })
+  assert.ok(html.includes('<h1><span class="sl-hnumber">第1章</span> 甲</h1>'), html.slice(html.indexOf('<body>'), html.indexOf('</body>')))
+  assert.ok(html.includes('<h2><span class="sl-hnumber">第1.1节</span> 乙</h2>'))
+  assert.ok(html.includes('<h3><span class="sl-hnumber">第1.1.1节</span> 丙</h3>'))
+  assert.ok(html.includes('<h2><span class="sl-hnumber">第1.2节</span> 丁</h2>'))
+  assert.ok(html.includes('<h3><span class="sl-hnumber">第1.2.1节</span> 戊</h3>'))
+
+  const gap = buildHtmlDocument({
+    title: '留空.md',
+    bodyHtml: '<h1>甲</h1><h2>乙</h2><h3>丙</h3>',
+    headingTemplates: ['{1}', '', '{1}.{2}.{3}', '{1}.{2}.{3}.{4}', '{1}.{2}.{3}.{4}.{5}', '{1}.{2}.{3}.{4}.{5}.{6}'],
+  })
+  assert.ok(gap.includes('<h1><span class="sl-hnumber">1</span> 甲</h1>'))
+  assert.ok(gap.includes('<h2>乙</h2>'), 'H2 留空：标题保持原样，不插 span / 空格')
+  assert.ok(gap.includes('<h3><span class="sl-hnumber">1.1.1</span> 丙</h3>'), 'H3 仍是 1.1.1（不跳号）')
+})
+
+test('HTML 导出逐级模板：自定义、非法项回退该级默认、模板文字转义', () => {
   const custom = buildHtmlDocument({
     title: '自定义.md',
     bodyHtml: '<h1>甲</h1><h2>乙</h2><h2>丙</h2>',
-    headingTemplate: '{1}-{2}',
+    headingTemplates: SIX('{1}-{2}'),
   })
   assert.ok(custom.includes('<h1><span class="sl-hnumber">1</span> 甲</h1>'))
   assert.ok(custom.includes('<h2><span class="sl-hnumber">1-1</span> 乙</h2>'))
@@ -435,7 +479,7 @@ test('HTML 导出带 headingTemplate：自定义模板、非法模板回退默�
   const fallback = buildHtmlDocument({
     title: '回退.md',
     bodyHtml: '<h1>甲</h1><h2>乙</h2>',
-    headingTemplate: '{7}',
+    headingTemplates: ['{7}', '{1}.{2}', '{1}', '{1}', '{1}', '{1}'],
   })
   assert.ok(fallback.includes('<h1><span class="sl-hnumber">1</span> 甲</h1>'))
   assert.ok(fallback.includes('<h2><span class="sl-hnumber">1.1</span> 乙</h2>'))
@@ -443,7 +487,7 @@ test('HTML 导出带 headingTemplate：自定义模板、非法模板回退默�
   const escaped = buildHtmlDocument({
     title: '转义.md',
     bodyHtml: '<h1>甲</h1><h2>乙</h2>',
-    headingTemplate: '{1}<b>{2}',
+    headingTemplates: SIX('{1}<b>{2}'),
   })
   assert.ok(escaped.includes('<span class="sl-hnumber">1&lt;b&gt;1</span> 乙'))
   assert.equal(escaped.includes('<span class="sl-hnumber">1<b>1'), false)
