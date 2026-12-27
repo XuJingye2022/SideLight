@@ -131,6 +131,9 @@ jobs:
           if ($fv -ne "$version.0") { Write-Host "::error::setup FileVersion=$fv，应为 $version.0（安装器版本没有跟上 package.json）"; exit 1 }
           Write-Host "setup FileVersion=$fv"
 
+      - name: Verify installer integrity label and payload version
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File packaging/verify-installer.ps1 -PreflightOnly
+
       - name: Upload Windows setup
         uses: actions/upload-artifact@v4
         with:
