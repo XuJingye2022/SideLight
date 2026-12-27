@@ -186,20 +186,20 @@ jobs:
   release:
     # tag push 一定发布；手动触发只有勾了 publish 才发布，默认只构建上传 artifact
     if: github.event_name == 'push' || inputs.publish
-    needs: [preflight, windows-build, macos-build]
+    needs: [preflight, windows-build]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: write
     env:
-      SIGNING: ${{ needs.macos-build.outputs.signing }}
+      SIGNING: adhoc
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: out
 
-      - name: Build SHA256SUMS for the two assets and verify
+      - name: Build SHA256SUMS and verify available assets
         shell: bash
         run: |
           set -euo pipefail
@@ -210,22 +210,24 @@ jobs:
           rm -rf out/windows-setup out/macos-zip
 
           SETUP="$(find out -maxdepth 1 -type f -name 'Sidelight-*-win-x64-setup.exe' | head -1)"
-          MACZIP="$(find out -maxdepth 1 -type f -name 'Sidelight-*-macos-universal.zip' | head -1)"
-          for f in "$SETUP" "$MACZIP"; do
-            [ -n "$f" ] && [ -f "$f" ] || { echo "::error::缺少发布资产"; exit 1; }
-          done
+          MACZIP="$(find out -maxdepth 1 -type f -name 'Sidelight-*-macos-universal.zip' | head -1 || true)"
+          [ -n "$SETUP" ] && [ -f "$SETUP" ] || { echo "::error::缺少 Windows setup"; exit 1; }
+          ASSETS=("$SETUP")
+          if [ -n "$MACZIP" ] && [ -f "$MACZIP" ]; then ASSETS+=("$MACZIP"); fi
+          EXPECT="${#ASSETS[@]}"
 
           COUNT="$(find out -maxdepth 1 -type f \( -name '*.exe' -o -name '*.zip' \) | wc -l | tr -d ' ')"
-          [ "$COUNT" = "2" ] || { echo "::error::发布资产应为 2 个，实际 $COUNT"; exit 1; }
+          [ "$COUNT" = "$EXPECT" ] || { echo "::error::发布资产应为 $EXPECT 个，实际 $COUNT"; exit 1; }
 
           (
             cd out
-            sha256sum "$(basename "$SETUP")" "$(basename "$MACZIP")" > "SHA256SUMS-${VERSION}.txt"
+            sha256sum "${ASSETS[@]##*/}" > "SHA256SUMS-${VERSION}.txt"
             cat "SHA256SUMS-${VERSION}.txt"
           )
 
           FILES="$(find out -maxdepth 1 -type f | wc -l | tr -d ' ')"
-          [ "$FILES" = "3" ] || { echo "::error::发布包应为 3 个文件（2 资产 + checksum），实际 $FILES"; exit 1; }
+          EXPECT_FILES=$((EXPECT + 1))
+          [ "$FILES" = "$EXPECT_FILES" ] || { echo "::error::发布包应为 $EXPECT_FILES 个文件（$EXPECT 资产 + checksum），实际 $FILES"; exit 1; }
 
           ( cd out && sha256sum -c "SHA256SUMS-${VERSION}.txt" )
       - name: Generate release notes (six sections)
@@ -233,9 +235,10 @@ jobs:
         run: |
           node scripts/release-notes.mjs --dir out --out out/RELEASE_NOTES.md
           test -s out/RELEASE_NOTES.md
-          for name in "Sidelight-${VERSION}-win-x64-setup.exe" "Sidelight-${VERSION}-macos-universal.zip"; do
-            grep -q "$name" out/RELEASE_NOTES.md || { echo "::error::RELEASE_NOTES.md 缺资产 $name"; exit 1; }
-          done
+          grep -q "Sidelight-${VERSION}-win-x64-setup.exe" out/RELEASE_NOTES.md || { echo "::error::RELEASE_NOTES.md 缺 setup"; exit 1; }
+          if [ -f "out/Sidelight-${VERSION}-macos-universal.zip" ]; then
+            grep -q "Sidelight-${VERSION}-macos-universal.zip" out/RELEASE_NOTES.md || { echo "::error::RELEASE_NOTES.md 缺 macOS zip"; exit 1; }
+          fi
         env:
           VERSION: ${{ needs.preflight.outputs.version }}
 
@@ -262,7 +265,6 @@ jobs:
           append_body: false
           files: |
             out/*.exe
-            out/*.zip
             out/SHA256SUMS-*.txt
           overwrite_files: true
           fail_on_unmatched_files: true

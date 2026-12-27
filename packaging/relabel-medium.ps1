@@ -2,7 +2,8 @@ param(
   [string]$Repo = 'D:\Documents\SidelightProgram'
 )
 $ErrorActionPreference = 'Stop'
-$setup = Join-Path $Repo 'release\Sidelight-0.32.2-win-x64-setup.exe'
+$version = (Get-Content (Join-Path $Repo 'package.json') -Raw | ConvertFrom-Json).version
+$setup = Join-Path $Repo "release\Sidelight-$version-win-x64-setup.exe"
 $log = Join-Path $Repo '.tmp\relabel-medium.log'
 $lines = New-Object System.Collections.Generic.List[string]
 function Note([string]$text) { $lines.Add($text); Write-Host $text }
