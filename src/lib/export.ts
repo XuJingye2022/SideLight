@@ -252,6 +252,7 @@ const STYLES = `
   th { background: #e8f0ed; }
   th > p, td > p { margin: 0; }
   img { max-width: 100%; border-radius: 8px; }
+  img[width] { height: auto; }
   hr { border: 0; border-top: 1px solid #e4dfd4; margin: 2em 0; }
   a { color: #2b6d64; }
   input[type="checkbox"] { accent-color: #2b6d64; }

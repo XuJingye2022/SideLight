@@ -18,7 +18,7 @@ function isWholeWord(haystack: string, start: number, length: number): boolean {
 
 /**
  * 找出全文所有命中。查询为空或全是空白时没有命中。
- * 不区分大小写时两边都转小写再比，中文与其它非拉丁字符转小写后不变，等于按原样比。
+ * 不区分大小写使用字面正则的 i 标志，保留原始文本坐标。
  * 整词开关只看命中两端的字符是不是 ASCII 词字符：`state` 不命中 `states`，中文不受影响。
  * 可重叠：每次命中后从下一个字符继续找，'aaa' 里查 'aa' 得到两处。
  * 命中区间带块分隔符的跳过，也从下一个字符继续找，引文就不会跨段误匹配。
@@ -26,31 +26,48 @@ function isWholeWord(haystack: string, start: number, length: number): boolean {
 export function findAll(index: TextIndex, query: string, options: FindOptions): Match[] {
   if (query.trim() === '') return []
 
-  // 整篇只转一次小写，比在每个位置切片再转快。代价是极少数字符
-  // （例如 'İ' 小写后是 'i̇'）转完长度会变，含这类字符的正文里下标可能错位。
-  const haystack = options.caseSensitive ? index.text : index.text.toLowerCase()
-  const needle = options.caseSensitive ? query : query.toLowerCase()
-  const length = query.length
+  return findText(index.text, query, options, index.positions)
+}
 
+/** 正则只做字面匹配，避免 İ 等字符转小写后改变 UTF-16 偏移。 */
+export function findText(text: string, query: string, options: FindOptions, positions?: number[]): Match[] {
+  if (!query.trim() || query.includes(BLOCK_SEPARATOR)) return []
+  const escaped = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const pattern = new RegExp(escaped, options.caseSensitive ? 'g' : 'gi')
   const matches: Match[] = []
-  let cursor = 0
-  while (cursor + length <= haystack.length) {
-    const start = haystack.indexOf(needle, cursor)
-    if (start < 0) break
-
-    const from = index.positions[start]
-    const last = index.positions[start + length - 1]
-    if (from === undefined || last === undefined) break
-
-    const candidate = haystack.slice(start, start + length)
-    if (!candidate.includes(BLOCK_SEPARATOR) && (!options.wholeWord || isWholeWord(haystack, start, length))) {
-      matches.push({ from, to: last + 1 })
-    }
-
-    cursor = start + 1
+  for (let hit = pattern.exec(text); hit; hit = pattern.exec(text)) {
+    const start = hit.index
+    pattern.lastIndex = start + 1
+    if (options.wholeWord && !isWholeWord(text, start, query.length)) continue
+    const end = start + query.length - 1
+    const from = positions ? positions[start] : start
+    const last = positions ? positions[end] : end
+    if (from !== undefined && last !== undefined) matches.push({ from, to: last + 1 })
   }
-
   return matches
+}
+
+export function disjointMatches(matches: Match[]): Match[] {
+  let end = 0
+  return matches.filter((match) => {
+    if (match.from < end) return false
+    end = match.to
+    return true
+  })
+}
+
+/** 磁盘行列是 Markdown 位置。仅在呈现前后命中数相同的情况下按出现次序定位。 */
+export function globalMatchIndex(
+  markdown: string, term: string, hit: { line: number; column: number }, visibleCount: number,
+): number {
+  const text = markdown.replace(/\r\n?/g, '\n')
+  let offset = 0
+  for (let line = 1; line < hit.line; line++) {
+    offset = text.indexOf('\n', offset) + 1
+    if (!offset) return -1
+  }
+  const found = findText(text, term, { caseSensitive: false, wholeWord: false })
+  return found.length === visibleCount ? found.findIndex(({ from }) => from === offset + hit.column - 1) : -1
 }
 
 /**

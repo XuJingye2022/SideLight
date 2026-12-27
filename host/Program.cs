@@ -529,6 +529,7 @@ static class Program
     {
         string resolved = Resolve(path);
         if (Directory.Exists(resolved)) throw new DocException(409, "FILE_GONE");
+        long before = File.GetLastWriteTimeUtc(resolved).Ticks;
         byte[] bytes;
         try { bytes = File.ReadAllBytes(resolved); }
         catch (FileNotFoundException) { throw new DocException(409, "FILE_GONE"); }
@@ -597,6 +598,8 @@ static class Program
         meta.Text = text.Replace("\r\n", "\n");
         meta.LineCount = meta.Text.Split('\n').Length;
         meta.Mtime = File.GetLastWriteTimeUtc(resolved).Ticks;
+        if (meta.Mtime != before || new FileInfo(resolved).Length != meta.Size)
+            throw new DocException(409, "PATH_CHANGED");
         return meta;
     }
 
@@ -608,10 +611,32 @@ static class Program
 
     static byte[] BuildDocJson(DocMeta meta)
     {
+        return Encoding.UTF8.GetBytes(json.Serialize(DocumentPayload(meta)));
+    }
+
+    static Dictionary<string, object> DocumentPayload(DocMeta meta)
+    {
         Dictionary<string, object> doc = new Dictionary<string, object>();
         doc["v"] = 1;
         doc["ok"] = true;
         doc["fileName"] = SafeFileName(currentPath);
+        string file = NormalizePath(currentPath);
+        doc["docId"] = IdFor(file);
+        LastWorkspaceState last = lastWorkspace;
+        if (last != null)
+        {
+            string prefix = NormalizePath(last.Root).TrimEnd('\\') + "\\";
+            if (file.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                string path = file.Substring(prefix.Length).Replace('\\', '/');
+                string resolved;
+                if (ResolveWorkspacePath(last.Root, path, out resolved, false) == null)
+                {
+                    doc["workspaceToken"] = last.Token;
+                    doc["workspacePath"] = path;
+                }
+            }
+        }
         doc["encoding"] = meta.Encoding;
         doc["bom"] = meta.Bom;
         doc["eol"] = meta.Eol;
@@ -622,7 +647,39 @@ static class Program
         try { doc["readOnly"] = (File.GetAttributes(Resolve(currentPath)) & FileAttributes.ReadOnly) != 0; }
         catch (Exception) { doc["readOnly"] = true; }
         doc["text"] = meta.Text;
-        return Encoding.UTF8.GetBytes(json.Serialize(doc));
+        return doc;
+    }
+
+    static string ReloadDocument(Dictionary<string, object> message)
+    {
+        Dictionary<string, object> reply = new Dictionary<string, object>();
+        reply["v"] = 1;
+        reply["id"] = Str(message, "id");
+        reply["type"] = "doc-reload-result";
+        reply["ok"] = false;
+        try
+        {
+            if (currentPath == null || Str(message, "docId") != IdFor(NormalizePath(currentPath)))
+                reply["error"] = "PATH_CHANGED";
+            else
+            {
+                DocMeta fresh = ReadDocMeta(currentPath);
+                if (fresh.Text.Length > 6 * 1024 * 1024) throw new DocException(413, "TOO_LARGE");
+                reply["doc"] = DocumentPayload(fresh);
+                reply["ok"] = true;
+                string serialized = json.Serialize(reply);
+                currentMeta = fresh;
+                currentDocErrorCode = null;
+                currentDocErrorStatus = 0;
+                saveResults.Clear();
+                return serialized;
+            }
+        }
+        catch (DocException ex) { reply["error"] = ex.Code; }
+        catch { reply["error"] = "IO"; }
+        reply.Remove("doc");
+        reply["ok"] = false;
+        return json.Serialize(reply);
     }
 
     // GET /__doc：只认 127.0.0.1:47821 的 Host；不返回完整路径，不加 CORS 头。
@@ -788,6 +845,11 @@ static class Program
             Dictionary<string, object> msg = json.Deserialize<Dictionary<string, object>>(e.WebMessageAsJson);
             if (msg == null || !msg.ContainsKey("v") || Convert.ToInt32(msg["v"]) != 1) return;
             string type = msg.ContainsKey("type") ? Convert.ToString(msg["type"]) : null;
+            if (type == "doc-reload")
+            {
+                senderCore.PostWebMessageAsJson(ReloadDocument(msg));
+                return;
+            }
             if (type == "forget")
             {
                 currentPath = null;
@@ -822,9 +884,10 @@ static class Program
                 HandleGitMessage(senderCore, type, msg);
                 return;
             }
-            if (type == "workspace-open" || type == "workspace-restore" || type == "workspace-list" ||
+            if (type == "workspace-open" || type == "workspace-restore" || type == "workspace-restore-last" ||
+                type == "workspace-touch" || type == "workspace-list" ||
                 type == "workspace-read" || type == "workspace-write" || type == "workspace-create" ||
-                type == "workspace-delete" || type == "workspace-rename" || type == "workspace-stat" ||
+                type == "workspace-delete" || type == "workspace-recycle" || type == "workspace-rename" || type == "workspace-stat" ||
                 type == "workspace-same")
             {
                 HandleWorkspaceMessage(senderCore, type, msg);
@@ -1102,6 +1165,7 @@ static class Program
         Dictionary<string, object> restored = WorkspaceReply(id, type, null);
         restored["token"] = last.Token;
         restored["name"] = WorkspaceDisplayName(last.Root);
+        restored["workspaceId"] = IdFor(last.Root);
         restored["path"] = last.Path ?? "";
         return restored;
     }
@@ -1277,6 +1341,7 @@ static class Program
                         reply = WorkspaceReply(id, type, null);
                         reply["token"] = token;
                         reply["name"] = WorkspaceDisplayName(root);
+                        reply["workspaceId"] = IdFor(root);
                         Log("workspace opened");
                     }
                 }
@@ -1338,12 +1403,14 @@ static class Program
             Dictionary<string, object> restored = WorkspaceReply(id, type, null);
             restored["token"] = token;
             restored["name"] = WorkspaceDisplayName(root);
+            restored["workspaceId"] = IdFor(root);
             return restored;
         }
         if (type == "workspace-list") return WorkspaceList(id, type, root, msg);
         if (type == "workspace-read") return WorkspaceRead(id, type, root, msg);
         if (type == "workspace-write") return WorkspaceWrite(id, type, root, msg);
         if (type == "workspace-create") return WorkspaceCreate(id, type, root, msg);
+        if (type == "workspace-recycle") return WorkspaceRecycle(id, type, root, msg);
         if (type == "workspace-delete") return WorkspaceDelete(id, type, root, msg);
         if (type == "workspace-rename") return WorkspaceRename(id, type, root, msg);
         if (type == "workspace-stat") return WorkspaceStat(id, type, root, msg);
@@ -1408,9 +1475,11 @@ static class Program
         if (err != null) return WorkspaceReply(id, type, err);
         if (Directory.Exists(full)) return WorkspaceReply(id, type, "NOT_A_FILE");
         if (!File.Exists(full)) return WorkspaceReply(id, type, "NOT_FOUND");
+        DateTime before;
         try
         {
             FileInfo info = new FileInfo(full);
+            before = info.LastWriteTimeUtc;
             if (info.Length > MaxWorkspaceFileBytes) return WorkspaceReply(id, type, "TOO_LARGE");
         }
         catch (Exception ex) { return WorkspaceReply(id, type, MapWorkspaceIoError(ex)); }
@@ -1429,6 +1498,9 @@ static class Program
                 }
                 bytes = ms.ToArray();
             }
+            FileInfo after = new FileInfo(full);
+            if (!after.Exists || after.LastWriteTimeUtc != before || after.Length != bytes.Length)
+                return WorkspaceReply(id, type, "PATH_CHANGED");
         }
         catch (Exception ex) { return WorkspaceReply(id, type, MapWorkspaceIoError(ex)); }
         string data;
@@ -1445,7 +1517,7 @@ static class Program
         reply["encoding"] = encoding;
         reply["data"] = data;
         reply["size"] = bytes.Length;
-        try { reply["mtime"] = UnixMs(File.GetLastWriteTimeUtc(full)); } catch (Exception) { reply["mtime"] = UnixMs(DateTime.UtcNow); }
+        reply["mtime"] = UnixMs(before);
         return reply;
     }
 
@@ -1482,7 +1554,16 @@ static class Program
             }
             catch (Exception ex) { return WorkspaceReply(id, type, MapWorkspaceIoError(ex)); }
         }
-        try { WorkspaceAtomicWrite(full, payload); }
+        long? expectedMtime = null;
+        if (msg.ContainsKey("expectedMtime"))
+        {
+            long value;
+            if (!long.TryParse(Convert.ToString(msg["expectedMtime"]), out value))
+                return WorkspaceReply(id, type, "BAD_REQUEST");
+            expectedMtime = value;
+        }
+        try { WorkspaceAtomicWrite(full, payload, expectedMtime); }
+        catch (WorkspaceChangedException) { return WorkspaceReply(id, type, "PATH_CHANGED"); }
         catch (Exception ex)
         {
             Log("workspace write failed " + ex.GetType().Name);
@@ -1495,7 +1576,8 @@ static class Program
     }
 
     // 同目录临时文件 + 写入落盘 + File.Replace（目标存在）或 File.Move（新建）；失败清临时文件，原文件不动。
-    static void WorkspaceAtomicWrite(string target, byte[] payload)
+    sealed class WorkspaceChangedException : IOException { }
+    static void WorkspaceAtomicWrite(string target, byte[] payload, long? expectedMtime = null)
     {
         string dir = Path.GetDirectoryName(target);
         string temp = Path.Combine(dir, ".sidelight-tmp-" + Guid.NewGuid().ToString("N"));
@@ -1507,7 +1589,10 @@ static class Program
                 fs.Write(payload, 0, payload.Length);
                 fs.Flush(true);
             }
-            if (File.Exists(target))
+            bool exists = File.Exists(target);
+            if (expectedMtime.HasValue && (!exists || UnixMs(File.GetLastWriteTimeUtc(target)) != expectedMtime.Value))
+                throw new WorkspaceChangedException();
+            if (exists)
             {
                 try
                 {
@@ -1516,6 +1601,8 @@ static class Program
                 }
                 catch (Exception ex)
                 {
+                    if (expectedMtime.HasValue && (!File.Exists(target) || UnixMs(File.GetLastWriteTimeUtc(target)) != expectedMtime.Value))
+                        throw new WorkspaceChangedException();
                     Log("workspace replace failed " + ex.GetType().Name + ", trying MoveFileEx");
                     if (!MoveFileEx(temp, target, 0x1 | 0x8))
                     {
@@ -1572,24 +1659,29 @@ static class Program
             dirReply["kind"] = "directory";
             return dirReply;
         }
-        if (Directory.Exists(full)) return WorkspaceReply(id, type, "NOT_A_FILE");
-        if (!File.Exists(full))
+        bool exclusive = msg.ContainsKey("exclusive") && msg["exclusive"] is bool && (bool)msg["exclusive"];
+        if (Directory.Exists(full)) return WorkspaceReply(id, type, exclusive ? "EXISTS" : "NOT_A_FILE");
+        bool created = false;
+        if (exclusive || !File.Exists(full))
         {
             string parent = Path.GetDirectoryName(full);
             if (string.IsNullOrEmpty(parent) || !Directory.Exists(parent)) return WorkspaceReply(id, type, "NOT_FOUND");
             try
             {
                 using (new FileStream(full, FileMode.CreateNew, FileAccess.Write, FileShare.None)) { }
+                created = true;
             }
-            catch (IOException)
+            catch (IOException ex)
             {
-                if (Directory.Exists(full)) return WorkspaceReply(id, type, "NOT_A_FILE");
-                if (!File.Exists(full)) return WorkspaceReply(id, type, "IO");
+                if (Directory.Exists(full)) return WorkspaceReply(id, type, exclusive ? "EXISTS" : "NOT_A_FILE");
+                if (!File.Exists(full)) return WorkspaceReply(id, type, MapWorkspaceIoError(ex));
+                if (exclusive) return WorkspaceReply(id, type, "EXISTS");
             }
             catch (Exception ex) { return WorkspaceReply(id, type, MapWorkspaceIoError(ex)); }
         }
         Dictionary<string, object> reply = WorkspaceReply(id, type, null);
         reply["kind"] = "file";
+        if (exclusive) reply["created"] = created;
         return reply;
     }
 
@@ -1620,6 +1712,26 @@ static class Program
             }
         }
         Directory.Delete(dir, false);
+    }
+
+    // 用户删除文档只走系统回收站。workspace-delete 留给缓存清理等底层操作。
+    static Dictionary<string, object> WorkspaceRecycle(string id, string type, string root, Dictionary<string, object> msg)
+    {
+        if (!WorkspaceHasString(msg, "path")) return WorkspaceReply(id, type, "BAD_REQUEST");
+        string path;
+        string error = ResolveWorkspacePath(root, msg["path"], out path, false);
+        if (error != null) return WorkspaceReply(id, type, error);
+        if (Directory.Exists(path)) return WorkspaceReply(id, type, "NOT_A_FILE");
+        if (!File.Exists(path)) return WorkspaceReply(id, type, "NOT_FOUND");
+        string extension = Path.GetExtension(path).ToLowerInvariant();
+        if (extension != ".md" && extension != ".markdown") return WorkspaceReply(id, type, "NOT_ALLOWED");
+        try
+        {
+            if (new DriveInfo(Path.GetPathRoot(path)).DriveType == DriveType.Fixed && RecycleOnly.Move(path))
+                return WorkspaceReply(id, type, null);
+        }
+        catch (Exception ex) { Log("recycle refused " + ex.GetType().Name); }
+        return WorkspaceReply(id, type, "RECYCLE_UNAVAILABLE");
     }
 
     static Dictionary<string, object> WorkspaceDelete(string id, string type, string root, Dictionary<string, object> msg)
@@ -1813,6 +1925,21 @@ static class Program
             string text = "# 标题\n第一行\n";
             r = op("workspace-write", WsFields("path", "中文 目录/笔记 一.md", "encoding", "text", "data", text));
             check("write 文本", okOf(r) && Convert.ToInt32(r["size"]) == Encoding.UTF8.GetByteCount(text), errorOf(r));
+            check("排他新建拒绝已存在文件", expectError(op("workspace-create", WsFields("path", "中文 目录/笔记 一.md", "kind", "file", "exclusive", true)), "EXISTS"), "");
+            check("缓存仍可幂等打开", okOf(op("workspace-create", WsFields("path", "中文 目录/笔记 一.md", "kind", "file"))), "");
+            long firstTime = Long(r, "mtime");
+            check("工作区写入拒绝过期版本", expectError(op("workspace-write", WsFields("path", "中文 目录/笔记 一.md",
+                "encoding", "text", "data", "错误版本", "expectedMtime", firstTime - 1)), "PATH_CHANGED"), "");
+            check("工作区写入拒绝重建外部已删文档", expectError(op("workspace-write", WsFields("path", "已删除.md",
+                "encoding", "text", "data", "错误版本", "expectedMtime", firstTime)), "PATH_CHANGED") &&
+                !File.Exists(Path.Combine(rootFull, "已删除.md")), "");
+            check("工作区写入接受核对过的版本", okOf(op("workspace-write", WsFields("path", "中文 目录/笔记 一.md",
+                "encoding", "text", "data", text, "expectedMtime", firstTime))), "");
+            check("系统回收拒绝目录和越界路径", expectError(op("workspace-recycle", WsFields("path", "中文 目录")), "NOT_A_FILE") &&
+                expectError(op("workspace-recycle", WsFields("path", "../测试.md")), "INVALID_PATH"), "");
+            RecycleOnly sink = new RecycleOnly();
+            check("Shell 永久删除前中止，允许回收", sink.PreDeleteItem(0, IntPtr.Zero) < 0 &&
+                sink.PreDeleteItem(0x80, IntPtr.Zero) == 0, "");
             Dictionary<string, object> readB64 = op("workspace-read", WsFields("path", "中文 目录/笔记 一.md", "encoding", "base64"));
             byte[] decoded = okOf(readB64) ? Convert.FromBase64String((string)readB64["data"]) : new byte[0];
             check("read base64 与写入字节一致", okOf(readB64) && Convert.ToBase64String(decoded) == Convert.ToBase64String(Encoding.UTF8.GetBytes(text)), errorOf(readB64));
@@ -2076,6 +2203,10 @@ static class Program
                 workspaceOrder.Clear();
                 lastWorkspace = null;
             }
+            Dictionary<string, object> created = op("workspace-create", WsFields("path", "排他新建.md", "kind", "file", "exclusive", true));
+            check("排他新建回传已创建，重试拒绝同名空文件", okOf(created) && Convert.ToBoolean(created["created"]) &&
+                expectError(op("workspace-create", WsFields("path", "排他新建.md", "kind", "file", "exclusive", true)), "EXISTS"), "");
+            CheckDocumentLifecycle(rootFull, token, check);
             // 根下最终不应有临时文件残留
             string[] leftovers = Directory.GetFiles(rootFull, ".sidelight-tmp-*", SearchOption.AllDirectories);
             check("无原子写临时文件残留", leftovers.Length == 0, string.Join(",", leftovers));
@@ -2098,6 +2229,69 @@ static class Program
             try { File.WriteAllText(outPath, json.Serialize(report), new UTF8Encoding(false)); } catch (Exception) { Environment.Exit(1); }
         }
         Environment.Exit(allOk ? 0 : 1);
+    }
+
+    // 与现有 --workspace-selftest 共用隔离空目录；不触发系统回收，不打开窗口。
+    static void CheckDocumentLifecycle(string root, string token, Func<string, bool, string, bool> check)
+    {
+        string dir = Path.Combine(root, "生命周期");
+        Directory.CreateDirectory(dir);
+        string source = Path.Combine(dir, "周记.md");
+        File.WriteAllText(source, "初稿");
+        SetCurrentDoc(source);
+        lastWorkspace = new LastWorkspaceState { Root = root, Token = token, Path = "" };
+        Dictionary<string, object> doc = DocumentPayload(currentMeta);
+        string id = Str(doc, "docId");
+        check("单文件精确匹配工作区，不泄漏绝对路径", id.Length == 16 && Str(doc, "workspaceToken") == token &&
+            Str(doc, "workspacePath") == "生命周期/周记.md" && !json.Serialize(doc).Contains(root.Replace("\\", "\\\\")), "");
+        lastWorkspace = new LastWorkspaceState { Root = Path.Combine(root, "别处"), Token = token, Path = "" };
+        check("工作区外的同名文档不可绑定", !DocumentPayload(currentMeta).ContainsKey("workspacePath"), "");
+        lastWorkspace = null;
+        check("三端缓存键向量一致", CacheKey("周记.md") == "周记~fea43d6127e26868" &&
+            CacheKey("甲📝.md") == "甲~182fcaa26da94c1c" &&
+            CacheKey("屏幕 截图（2）.markdown") == "屏幕-截图-2~4cd39f347610d9d9", "");
+        string draft = DraftPath();
+        string draftDir = Path.GetDirectoryName(draft);
+        Directory.CreateDirectory(draftDir);
+        string old = Path.Combine(draftDir, "周记.md");
+        File.WriteAllText(old, "上次的草稿");
+        check("唯一候选能回读旧草稿", ReadableCachePath(draft) == old, "");
+        string first = Path.Combine(dir, "旧稿.md");
+        File.WriteAllText(first, "另篇");
+        SetCurrentDoc(first);
+        string previous = Path.Combine(draftDir, "旧稿.md");
+        File.WriteAllText(previous, "旧草稿");
+        check("主动丢弃后不再提示，保留旧件", ClearDraft() == null && ReadableCachePath(DraftPath()) == null &&
+            File.Exists(previous), "");
+        SetCurrentDoc(source);
+        File.WriteAllText(Path.Combine(dir, "周记.markdown"), "同名的另一篇");
+        check("扩展名有歧义则跳过，旧草稿保留", ReadableCachePath(draft) == null && File.Exists(old), "");
+        long size, mtime;
+        check("新草稿独立保存", WriteDraft("原文档草稿", out size, out mtime) == null &&
+            ReadableCachePath(draft) == draft && File.ReadAllText(old) == "上次的草稿", "");
+        check("按 UTF-8 字节拒绝重开时读不回的超限中文草稿", WriteDraft(new string('稿', 2097153), out size, out mtime) == "TOO_LARGE" &&
+            File.ReadAllText(draft) == "原文档草稿", "");
+        closePending = true;
+        HandleDraftMessage(null, "close-answer", WsFields("action", "cancel"));
+        check("取消关闭保留原稿", !closeConfirmed && !closePending && File.ReadAllText(draft) == "原文档草稿", "");
+        closePending = true;
+        HandleDraftMessage(null, "close-answer", WsFields("action", "workspace-close", "text", "工作区草稿"));
+        check("工作区关窗不覆盖或清除原单文件草稿", closeConfirmed && !closePending &&
+            File.ReadAllText(draft) == "原文档草稿", "");
+        closeConfirmed = false;
+        File.WriteAllText(source, "外部修改过的文稿");
+        check("单文件外部改稿拒绝覆盖", SaveDocument("save-test", "本地修改").Contains("PATH_CHANGED") &&
+            File.ReadAllText(source) == "外部修改过的文稿", "");
+        string wrong = ReloadDocument(WsFields("id", "reload-wrong", "docId", "other"));
+        check("重载拒绝错误身份", wrong.Contains("reload-wrong") && wrong.Contains("PATH_CHANGED") && currentMeta.Text == "初稿", "");
+        File.WriteAllBytes(source, new byte[] { 0 });
+        string invalid = ReloadDocument(WsFields("id", "reload-failed", "docId", id));
+        check("重载失败返回原 id 并保留基线", invalid.Contains("reload-failed") && invalid.Contains("ENCODING") &&
+            currentMeta.Text == "初稿", "");
+        File.WriteAllText(source, "新版本");
+        string ok = ReloadDocument(WsFields("id", "reload-ok", "docId", id));
+        check("重载成功更新基线和正文", ok.Contains("reload-ok") && ok.Contains("doc-reload-result") &&
+            ok.Contains("新版本") && currentMeta.Text == "新版本", "");
     }
 
     // ---------- 本地 Git（工作区 token 版）----------
@@ -3471,6 +3665,13 @@ static class Program
                 closePending = false;
                 return;
             }
+            if (action == "workspace-close")
+            {
+                closeConfirmed = true;
+                closePending = false;
+                CloseMainForm();
+                return;
+            }
             if (action == "discard")
             {
                 string clearError = ClearDraft();
@@ -3540,16 +3741,32 @@ static class Program
         }
     }
 
-    // 与 src/lib/cache.ts 的 cacheKey() 同一套：去扩展名、非法字符换 -、合并 -、40 截断，超长加 4 位哈希。
+    // 与 src/lib/cache.ts 同一规则。~ 将新版键与旧的清洗名空间隔开。
     static string CacheKey(string fileName)
+    {
+        string label = CleanCacheName(fileName);
+        if (label.Length > 20) label = label.Substring(0, 20);
+        ulong hash = 14695981039346656037UL;
+        foreach (byte value in Encoding.UTF8.GetBytes(fileName))
+            hash = unchecked((hash ^ value) * 1099511628211UL);
+        return label + "~" + hash.ToString("x16");
+    }
+
+    static string CleanCacheName(string fileName)
     {
         string name = Path.GetFileName(fileName == null ? "" : fileName);
         int dot = name.LastIndexOf('.');
         string body = dot > 0 ? name.Substring(0, dot) : name;
         string cleaned = UnsafeKey.Replace(body, "-");
         cleaned = System.Text.RegularExpressions.Regex.Replace(cleaned, "-{2,}", "-").Trim('-');
-        if (cleaned.Length == 0) return "untitled";
+        return cleaned.Length == 0 ? "untitled" : cleaned;
+    }
+
+    static string OldCacheKey(string fileName, bool truncated)
+    {
+        string cleaned = CleanCacheName(fileName);
         if (cleaned.Length <= 40) return cleaned;
+        if (truncated) return cleaned.Substring(0, 40).TrimEnd('-');
         string head = cleaned.Substring(0, 36).TrimEnd('-');
         return head + "-" + Fnv1a4(cleaned);
     }
@@ -3566,6 +3783,34 @@ static class Program
         return (hash & 0xFFFF).ToString("x4");
     }
 
+    static string ReadableCachePath(string path)
+    {
+        if (path == null || File.Exists(path) || currentPath == null) return path;
+        try
+        {
+            string source = Resolve(currentPath);
+            string name = Path.GetFileName(source);
+            foreach (bool truncated in new bool[] { false, true })
+            {
+                string key = OldCacheKey(name, truncated);
+                string old = Path.Combine(Path.GetDirectoryName(path), key + Path.GetExtension(path));
+                if (!File.Exists(old)) continue;
+                if (File.Exists(path + ".dismissed")) return null;
+                bool found = false;
+                foreach (string child in Directory.EnumerateFiles(Path.GetDirectoryName(source)))
+                {
+                    string other = Path.GetFileName(child);
+                    if (other == name) found = true;
+                    else if (string.Equals(OldCacheKey(other, false), key, StringComparison.OrdinalIgnoreCase) ||
+                             string.Equals(OldCacheKey(other, true), key, StringComparison.OrdinalIgnoreCase)) return null;
+                }
+                if (found) return old;
+            }
+        }
+        catch { return null; }
+        return null;
+    }
+
     static string DraftPath()
     {
         if (currentPath == null) return null;
@@ -3580,7 +3825,7 @@ static class Program
         bytes = 0;
         mtime = 0;
         if (currentPath == null) return "NO_PATH";
-        if (text.Length > 6 * 1024 * 1024) return "TOO_LARGE";
+        if (Encoding.UTF8.GetByteCount(text) > 6 * 1024 * 1024) return "TOO_LARGE";
         string path = DraftPath();
         try
         {
@@ -3605,6 +3850,8 @@ static class Program
         try
         {
             if (File.Exists(path)) File.Delete(path);
+            if (ReadableCachePath(path) != null)
+                using (File.Open(path + ".dismissed", FileMode.OpenOrCreate, FileAccess.Write)) {}
             Log("draft cleared file=" + SafeFileName(path));
             return null;
         }
@@ -3631,7 +3878,7 @@ static class Program
             WriteResponse(stream, 404, "application/json; charset=utf-8", BuildErrorJson("NO_DOC"), false);
             return;
         }
-        string path = DraftPath();
+        string path = ReadableCachePath(DraftPath());
         if (path == null || !File.Exists(path))
         {
             Dictionary<string, object> none = new Dictionary<string, object>();
@@ -3727,7 +3974,7 @@ static class Program
             WriteResponse(stream, 200, "application/json; charset=utf-8", emptyBody, false);
             return;
         }
-        string path = AnnotationsPath();
+        string path = ReadableCachePath(AnnotationsPath());
         if (path == null || !File.Exists(path))
         {
             WriteResponse(stream, 200, "application/json; charset=utf-8", emptyBody, false);
@@ -4824,4 +5071,111 @@ static class Program
         WriteResponse(stream, 200, "application/json; charset=utf-8", Encoding.UTF8.GetBytes(json.Serialize(body)), false);
     }
 
+}
+
+// IFileOperation 的接口方法按 Windows SDK 的虚表顺序声明。未调用的方法仅占位。
+[ComImport, Guid("947AAB5F-0A5C-4C13-B4D6-4BF7836FC9F8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IRecycleOperation
+{
+    void Advise();
+    void Unadvise();
+    void SetOperationFlags(uint flags);
+    void SetProgressMessage();
+    void SetProgressDialog();
+    void SetProperties();
+    void SetOwnerWindow();
+    void ApplyPropertiesToItem();
+    void ApplyPropertiesToItems();
+    void RenameItem();
+    void RenameItems();
+    void MoveItem();
+    void MoveItems();
+    void CopyItem();
+    void CopyItems();
+    void DeleteItem(IntPtr item, [MarshalAs(UnmanagedType.Interface)] IRecycleSink sink);
+    void DeleteItems();
+    void NewItem();
+    void PerformOperations();
+    void GetAnyOperationsAborted([MarshalAs(UnmanagedType.Bool)] out bool aborted);
+}
+
+[ComVisible(true), Guid("04B0F1A7-9490-44BC-96E1-4296A31252E2"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+public interface IRecycleSink
+{
+    void StartOperations();
+    void FinishOperations(int result);
+    void PreRenameItem(uint flags, IntPtr item, IntPtr name);
+    void PostRenameItem(uint flags, IntPtr item, IntPtr name, int result, IntPtr target);
+    void PreMoveItem(uint flags, IntPtr item, IntPtr folder, IntPtr name);
+    void PostMoveItem(uint flags, IntPtr item, IntPtr folder, IntPtr name, int result, IntPtr target);
+    void PreCopyItem(uint flags, IntPtr item, IntPtr folder, IntPtr name);
+    void PostCopyItem(uint flags, IntPtr item, IntPtr folder, IntPtr name, int result, IntPtr target);
+    [PreserveSig] int PreDeleteItem(uint flags, IntPtr item);
+    void PostDeleteItem(uint flags, IntPtr item, int result, IntPtr recycled);
+    void PreNewItem(uint flags, IntPtr folder, IntPtr name);
+    void PostNewItem(uint flags, IntPtr folder, IntPtr name, IntPtr template, uint attrs, int result, IntPtr target);
+    void UpdateProgress(uint total, uint completed);
+    void ResetTimer();
+    void PauseTimer();
+    void ResumeTimer();
+}
+
+[ComVisible(true), ClassInterface(ClassInterfaceType.None)]
+public sealed class RecycleOnly : IRecycleSink
+{
+    const uint FOFX_RECYCLEONDELETE = 0x00080000;
+    const uint FOF_SILENT_NOERRORUI_NOCONFIRMATION = 0x00000414;
+    const uint TSF_DELETE_RECYCLE_IF_POSSIBLE = 0x80;
+    bool recycled;
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, PreserveSig = false)]
+    static extern void SHCreateItemFromParsingName(string path, IntPtr context, ref Guid iid, out IntPtr item);
+
+    public static bool Move(string path)
+    {
+        Guid iid = new Guid("43826D1E-E718-42EE-BC55-A1E261C37BFE");
+        IntPtr item = IntPtr.Zero;
+        IRecycleOperation op = null;
+        try
+        {
+            SHCreateItemFromParsingName(path, IntPtr.Zero, ref iid, out item);
+            op = (IRecycleOperation)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("3AD05575-8857-4850-9277-11B85BDB8E09")));
+            RecycleOnly sink = new RecycleOnly();
+            op.SetOperationFlags(FOFX_RECYCLEONDELETE | FOF_SILENT_NOERRORUI_NOCONFIRMATION);
+            op.DeleteItem(item, sink);
+            op.PerformOperations();
+            bool aborted;
+            op.GetAnyOperationsAborted(out aborted);
+            return !aborted && sink.recycled;
+        }
+        finally
+        {
+            if (item != IntPtr.Zero) Marshal.Release(item);
+            if (op != null) Marshal.ReleaseComObject(op);
+        }
+    }
+
+    // Shell 在不能回收、准备退化成永久删除时会清掉回收标志。此时直接中止。
+    public int PreDeleteItem(uint flags, IntPtr item)
+    {
+        return (flags & TSF_DELETE_RECYCLE_IF_POSSIBLE) != 0 ? 0 : unchecked((int)0x80004004);
+    }
+    public void PostDeleteItem(uint flags, IntPtr item, int result, IntPtr recycledItem)
+    {
+        recycled = result >= 0 && recycledItem != IntPtr.Zero;
+    }
+    public void StartOperations() {}
+    public void FinishOperations(int result) {}
+    public void PreRenameItem(uint flags, IntPtr item, IntPtr name) {}
+    public void PostRenameItem(uint flags, IntPtr item, IntPtr name, int result, IntPtr target) {}
+    public void PreMoveItem(uint flags, IntPtr item, IntPtr folder, IntPtr name) {}
+    public void PostMoveItem(uint flags, IntPtr item, IntPtr folder, IntPtr name, int result, IntPtr target) {}
+    public void PreCopyItem(uint flags, IntPtr item, IntPtr folder, IntPtr name) {}
+    public void PostCopyItem(uint flags, IntPtr item, IntPtr folder, IntPtr name, int result, IntPtr target) {}
+    public void PreNewItem(uint flags, IntPtr folder, IntPtr name) {}
+    public void PostNewItem(uint flags, IntPtr folder, IntPtr name, IntPtr template, uint attrs, int result, IntPtr target) {}
+    public void UpdateProgress(uint total, uint completed) {}
+    public void ResetTimer() {}
+    public void PauseTimer() {}
+    public void ResumeTimer() {}
 }

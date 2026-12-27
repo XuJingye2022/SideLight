@@ -9,6 +9,11 @@ import {
   base64ToBytes,
   bytesToBase64,
   clearHostWorkspaceSession,
+  createWorkspaceWriter,
+  createFreshFile,
+  hostErrorCode,
+  hostWorkspaceIdOf,
+  recycleWorkspaceFile,
   hostDirectoryHandle,
   hostError,
   hostTokenOf,
@@ -193,7 +198,12 @@ class FakeWorkspaceHost {
         }
         return this.emit(this.reply(type, id, null, { encoding: msg.encoding, data, size: file.bytes.byteLength, mtime: file.mtime }))
       }
+      case 'workspace-recycle':
+        return this.emit(this.reply(type, id, 'RECYCLE_UNAVAILABLE'))
       case 'workspace-write': {
+        if (msg.expectedMtime !== undefined && msg.expectedMtime !== this.files.get(String(path))?.mtime) {
+          return this.emit(this.reply(type, id, 'PATH_CHANGED'))
+        }
         const rel = needPath(false)
         if (rel === null) return
         if (msg.encoding !== 'text' && msg.encoding !== 'base64') return this.emit(this.reply(type, id, 'BAD_REQUEST'))
@@ -230,13 +240,14 @@ class FakeWorkspaceHost {
           return this.emit(this.reply(type, id, null, { kind: 'directory' }))
         }
         if (msg.kind === 'file') {
+          if (msg.exclusive && (this.dirs.has(rel) || this.fileKey(rel) !== null)) return this.emit(this.reply(type, id, 'EXISTS'))
           if (this.dirs.has(rel)) return this.emit(this.reply(type, id, 'NOT_A_FILE'))
           if (this.fileKey(rel) === null) {
             if (!this.dirs.has(parentOfHostPath(rel))) return this.emit(this.reply(type, id, 'NOT_FOUND'))
             this.clock += 1000
             this.files.set(rel, { bytes: new Uint8Array(0), mtime: this.clock })
           }
-          return this.emit(this.reply(type, id, null, { kind: 'file' }))
+          return this.emit(this.reply(type, id, null, { kind: 'file', created: msg.exclusive === true }))
         }
         return this.emit(this.reply(type, id, 'BAD_REQUEST'))
       }
@@ -815,6 +826,7 @@ test('两个宿主与页面使用同一组 workspace-* 固定消息（静态门�
     'workspace-write',
     'workspace-create',
     'workspace-delete',
+    'workspace-recycle',
     'workspace-rename',
     'workspace-stat',
     'workspace-same',
@@ -834,5 +846,78 @@ test('两个宿主与页面使用同一组 workspace-* 固定消息（静态门�
   for (const forbidden of ['["absolutePath"]', '["cwd"]', 'msg["root"]', 'body["root"]']) {
     assert.equal(cs.includes(forbidden), false, `Windows 宿主不应读取 ${forbidden}`)
     assert.equal(swift.includes(forbidden), false, `macOS 宿主不应读取 ${forbidden}`)
+  }
+})
+
+test('稳定工作区身份随目录和文件句柄传递，令牌轮换不改变标识', async () => {
+  const workspaceId = '0011223344556677'
+  for (const fake of [new FakeWorkspaceHost(), new FakeWorkspaceHost()]) {
+    fake.addFile('目录/同名.md', '当前')
+    const root = hostDirectoryHandle({ token: fake.token, name: fake.name, workspaceId }, fake.transport)
+    const dir = await root.getDirectoryHandle('目录')
+    const file = await dir.getFileHandle('同名.md')
+    for (const handle of [root, dir, file]) assert.equal(hostWorkspaceIdOf(handle), workspaceId)
+    const workspace = await workspaceFromHandle(root)
+    assert.equal(hostWorkspaceIdOf(flattenFiles(workspace.root)[0].handle), workspaceId)
+    assert.equal(hostWorkspaceIdOf(hostDirectoryHandle(fake, fake.transport)), fake.token)
+  }
+  assert.equal(hostWorkspaceIdOf({ name: '本机目录' }), null)
+})
+
+test('宿主写入在 close 时核对预期修改时间，冲突后外部版本仍在', async () => {
+  const fake = new FakeWorkspaceHost()
+  fake.addFile('草稿.md', '旧稿')
+  const file = await hostDirectoryHandle(fake, fake.transport).getFileHandle('草稿.md')
+  const writer = await createWorkspaceWriter(file, (await file.getFile()).lastModified)
+  await writer.write('本地')
+  fake.addFile('草稿.md', '外部')
+  await assert.rejects(writer.close(), (error: unknown) => hostErrorCode(error) === 'PATH_CHANGED')
+  assert.equal(fake.text('草稿.md'), '外部')
+  const retry = await createWorkspaceWriter(file, (await file.getFile()).lastModified)
+  await retry.write('重新确认')
+  await retry.close()
+  assert.equal(fake.text('草稿.md'), '重新确认')
+})
+
+test('系统回收失败与浏览器无回收支持均不退回永久删除', async () => {
+  const fake = new FakeWorkspaceHost()
+  fake.addFile('稿.md', '原件')
+  const file = await hostDirectoryHandle(fake, fake.transport).getFileHandle('稿.md')
+  await assert.rejects(recycleWorkspaceFile(file), /系统回收站/)
+  assert.equal(fake.received.at(-1)?.type, 'workspace-recycle')
+  assert.equal(fake.received.some((msg) => msg.type === 'workspace-delete'), false)
+  assert.equal(fake.text('稿.md'), '原件')
+  await assert.rejects(recycleWorkspaceFile({ kind: 'file' } as FileSystemFileHandle), /系统回收站/)
+})
+
+test('工作区排他新建拒绝重名和既有空文件，缓存仍可重复打开', async () => {
+  const fake = new FakeWorkspaceHost()
+  const root = hostDirectoryHandle(fake, fake.transport)
+  fake.addFile('文章.md', '保留原稿')
+  const taken = (error: unknown) => error instanceof DOMException && error.name === 'InvalidModificationError' && error.message.includes('已存在')
+  await assert.rejects(createFreshFile(root, '文章.md'), taken)
+  assert.equal(fake.received.at(-1)?.exclusive, true)
+  assert.equal(fake.text('文章.md'), '保留原稿')
+  assert.equal((await createFreshFile(root, '新文件.md')).name, '新文件.md')
+  await assert.rejects(createFreshFile(root, '新文件.md'), taken)
+  assert.equal((await root.getFileHandle('文章.md', { create: true })).name, '文章.md')
+})
+
+test('FSA 新建前先查重，权限错误不能当作新文件，返回非空文件也拒绝', async () => {
+  for (const mode of ['exists', 'denied', 'raced', 'ok']) {
+    let created = false
+    const root = {
+      async getFileHandle(name: string, options?: { create?: boolean }) {
+        if (!options?.create) {
+          if (mode === 'exists') return { name }
+          throw new DOMException('查重失败', mode === 'denied' ? 'NotAllowedError' : 'NotFoundError')
+        }
+        created = true
+        return { name, getFile: async () => ({ size: mode === 'raced' ? 12 : 0 }) }
+      },
+    } as unknown as FileSystemDirectoryHandle
+    if (mode === 'ok') assert.equal((await createFreshFile(root, '稿.md')).name, '稿.md')
+    else await assert.rejects(createFreshFile(root, '稿.md'), { name: mode === 'denied' ? 'NotAllowedError' : 'InvalidModificationError' })
+    assert.equal(created, mode === 'ok' || mode === 'raced')
   }
 })

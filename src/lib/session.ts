@@ -84,3 +84,33 @@ export function restorePlan(
   if (permission === 'prompt') return { action: 'confirm', session }
   return { action: 'none' }
 }
+
+// FSA 句柄重开后对象引用会变，仅在同一条目上复用阅读记录。
+const ids = new WeakMap<FileSystemHandle, Promise<string>>()
+export function readingIdentity(handle: FileSystemHandle) {
+  let pending = ids.get(handle)
+  if (!pending) {
+    pending = resolveIdentity(handle).catch(() => crypto.randomUUID())
+    ids.set(handle, pending)
+  }
+  return pending
+}
+
+async function resolveIdentity(handle: FileSystemHandle) {
+  const db = await openDb()
+  try {
+    const key = 'reading-roots'
+    const entries = await new Promise<Array<{ handle: FileSystemHandle; id: string }>>((resolve, reject) => {
+      const request = db.transaction(STORE).objectStore(STORE).get(key)
+      request.onsuccess = () => resolve(request.result ?? [])
+      request.onerror = () => reject(request.error)
+    })
+    for (const entry of entries) {
+      if (entry.handle.kind === handle.kind && entry.handle.name === handle.name &&
+        await handle.isSameEntry(entry.handle).catch(() => false)) return entry.id
+    }
+    const id = crypto.randomUUID()
+    db.transaction(STORE, 'readwrite').objectStore(STORE).put([{ handle, id }, ...entries].slice(0, 32), key)
+    return id
+  } finally { db.close() }
+}

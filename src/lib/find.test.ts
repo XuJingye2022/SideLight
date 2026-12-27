@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import type { TextIndex } from './annotations.ts'
-import { findAll, findNext, findPrevious, type FindOptions, type Match } from './find.ts'
+import { findText, globalMatchIndex, disjointMatches, findAll, findNext, findPrevious, type FindOptions, type Match } from './find.ts'
 
 const INSENSITIVE: FindOptions = { caseSensitive: false, wholeWord: false }
 const SENSITIVE: FindOptions = { caseSensitive: true, wholeWord: false }
@@ -194,4 +194,17 @@ test('只有一处命中时，两个方向都留在原处', () => {
   assert.equal(findNext(single, 9), 0)
   assert.equal(findPrevious(single, 6), 0)
   assert.equal(findPrevious(single, 5), 0)
+})
+
+test('源码匹配维持 UTF-16 坐标、字面路径与整词', () => {
+  assert.deepEqual(findText('İ🙂a.[x] A.[X]', 'a.[x]', INSENSITIVE), [{ from: 3, to: 8 }, { from: 9, to: 14 }])
+  assert.deepEqual(findText('a ab A', 'a', WHOLE_SENSITIVE), [{ from: 0, to: 1 }])
+  assert.deepEqual(disjointMatches(findText('aaaa', 'aa', INSENSITIVE)), [{ from: 0, to: 2 }, { from: 2, to: 4 }])
+})
+
+test('全局行列对应有标记的同一行第三个结果，隐藏或失配结果不能误跳', () => {
+  const md = '# 标题\r\n**甲** 甲 甲'
+  assert.equal(globalMatchIndex(md, '甲', { line: 2, column: 9 }, 3), 2)
+  assert.equal(globalMatchIndex(md, '甲', { line: 2, column: 9 }, 2), -1)
+  assert.equal(globalMatchIndex(md, '甲', { line: 2, column: 8 }, 3), -1)
 })

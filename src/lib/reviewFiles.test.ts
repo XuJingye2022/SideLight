@@ -3,6 +3,7 @@ import test from 'node:test'
 
 import { applyLiveReviewRow, reviewTruncatedNote, REVIEW_MAX_ROWS, type ReviewFilesResult } from './reviewFiles.ts'
 import { collectReviewFiles } from './reviewScan.ts'
+import { cacheKey, cachePath } from './cache.ts'
 import type { Workspace, WorkspaceFileNode } from './workspace.ts'
 
 /* ---------- 假 FSA：按 files 键前缀判目录，create / write 都记进 ops ---------- */
@@ -49,6 +50,13 @@ function makeFs(entries: Record<string, string>): FakeFs {
     ({
       kind: 'directory',
       name: dirPath ? (dirPath.split('/').pop() ?? dirPath) : 'ws',
+      async *entries() {
+        for (const path of files.keys()) {
+          if (!path.startsWith(prefixOf(dirPath))) continue
+          const child = path.slice(prefixOf(dirPath).length)
+          if (!child.includes('/')) yield [child, fileHandle(path)]
+        }
+      },
       async getFileHandle(name: string, options: { create?: boolean } = {}) {
         const path = prefixOf(dirPath) + name
         if (!files.has(path)) {
@@ -109,13 +117,15 @@ function store(annotations: StoredAnn[], notes: unknown[] = []): string {
 const node = (path: string): WorkspaceFileNode => ({ kind: 'file', name: path.split('/').pop() ?? path, path, handle: null })
 const workspaceOf = (rootHandle: FileSystemDirectoryHandle | null): Workspace => ({ name: 'ws', root: null, rootHandle })
 
+const annotationPath = (name: string) => cachePath('annotations', cacheKey(name))
+
 /** 一个文件一份批注档，供上限类用例批量造夹具 */
 function manyEntries(count: number): { entries: Record<string, string>; files: WorkspaceFileNode[] } {
   const entries: Record<string, string> = {}
   const files: WorkspaceFileNode[] = []
   for (let index = 0; index < count; index += 1) {
     const stem = `f${String(index).padStart(3, '0')}`
-    entries[`.sidelight/annotations/${stem}.json`] = store([ann('pending', 'open', stem)])
+    entries[annotationPath(`${stem}.md`)] = store([ann('pending', 'open', stem)])
     files.push(node(`ws/${stem}.md`))
   }
   return { entries, files }
@@ -125,7 +135,7 @@ function manyEntries(count: number): { entries: Record<string, string>; files: W
 
 test('open / in-progress / resolved 三档：只把 open 算进 open，total 是 3', async () => {
   const fs = makeFs({
-    '.sidelight/annotations/a.json': store([
+    [annotationPath('a.md')]: store([
       ann('pending', 'open', '1'),
       ann('pending', 'in-progress', '2'),
       ann('pending', 'resolved', '3'),
@@ -140,8 +150,8 @@ test('open / in-progress / resolved 三档：只把 open 算进 open，total 是
 
 test('旧档全结项（accepted / dismissed）不入列；旧 pending 按迁移表算 open', async () => {
   const fs = makeFs({
-    '.sidelight/annotations/a.json': store([ann('accepted'), ann('dismissed')]),
-    '.sidelight/annotations/b.json': store([ann('pending')]),
+    [annotationPath('a.md')]: store([ann('accepted'), ann('dismissed')]),
+    [annotationPath('b.md')]: store([ann('pending')]),
   })
   const result = await collectReviewFiles(workspaceOf(fs.root), [node('ws/a.md'), node('ws/b.md')])
   assert.deepEqual(
@@ -153,8 +163,8 @@ test('旧档全结项（accepted / dismissed）不入列；旧 pending 按迁移
 
 test('全部 wont-fix 不入列（已结项的档不造行）', async () => {
   const fs = makeFs({
-    '.sidelight/annotations/a.json': store([ann('dismissed', 'wont-fix', 'a1'), ann('dismissed', 'wont-fix', 'a2')]),
-    '.sidelight/annotations/b.json': store([ann('pending', 'open', 'b1')]),
+    [annotationPath('a.md')]: store([ann('dismissed', 'wont-fix', 'a1'), ann('dismissed', 'wont-fix', 'a2')]),
+    [annotationPath('b.md')]: store([ann('pending', 'open', 'b1')]),
   })
   const result = await collectReviewFiles(workspaceOf(fs.root), [node('ws/a.md'), node('ws/b.md')])
   assert.deepEqual(
@@ -165,8 +175,8 @@ test('全部 wont-fix 不入列（已结项的档不造行）', async () => {
 
 test('只有 in-progress：入列且 open 0；排序里排在 open 1 之后（open 降序）', async () => {
   const fs = makeFs({
-    '.sidelight/annotations/a.json': store([ann('pending', 'in-progress', 'a1'), ann('pending', 'in-progress', 'a2')]),
-    '.sidelight/annotations/b.json': store([ann('pending', 'open', 'b1')]),
+    [annotationPath('a.md')]: store([ann('pending', 'in-progress', 'a1'), ann('pending', 'in-progress', 'a2')]),
+    [annotationPath('b.md')]: store([ann('pending', 'open', 'b1')]),
   })
   const result = await collectReviewFiles(workspaceOf(fs.root), [node('ws/a.md'), node('ws/b.md')])
   assert.deepEqual(
@@ -181,8 +191,8 @@ test('只有 in-progress：入列且 open 0；排序里排在 open 1 之后（op
 
 test('只有 notes 的档、坏 JSON、没有批注档的文件都不入列', async () => {
   const fs = makeFs({
-    '.sidelight/annotations/notes.json': store([], [{ id: 'n1', kind: 'overall', note: '总评', createdAt: 0 }]),
-    '.sidelight/annotations/broken.json': '{ 不是 JSON',
+    [annotationPath('notes.md')]: store([], [{ id: 'n1', kind: 'overall', note: '总评', createdAt: 0 }]),
+    [annotationPath('broken.md')]: '{ 不是 JSON',
     'b.md': '正文',
     'c.md': '正文',
   })
@@ -197,7 +207,7 @@ test('只有 notes 的档、坏 JSON、没有批注档的文件都不入列', as
 })
 
 test('工作区根句柄为空：parentDirectory 拿不到目录，全部跳过', async () => {
-  const fs = makeFs({ '.sidelight/annotations/a.json': store([ann('pending', 'open')]) })
+  const fs = makeFs({ [annotationPath('a.md')]: store([ann('pending', 'open')]) })
   const result = await collectReviewFiles(workspaceOf(null), [node('ws/a.md')])
   assert.deepEqual(result.rows, [])
   assert.equal(result.scanned, 1)
@@ -217,7 +227,7 @@ test('parentDirectory 抛错：跳过该目录的文件，不抛异常', async (
 })
 
 test('子目录不存在：只跳过那篇，根目录的文件照常入列', async () => {
-  const fs = makeFs({ '.sidelight/annotations/a.json': store([ann('pending', 'open')]) })
+  const fs = makeFs({ [annotationPath('a.md')]: store([ann('pending', 'open')]) })
   const result = await collectReviewFiles(workspaceOf(fs.root), [node('ws/a.md'), node('ws/sub/b.md')])
   assert.deepEqual(
     result.rows.map((row) => row.path),
@@ -227,7 +237,7 @@ test('子目录不存在：只跳过那篇，根目录的文件照常入列', as
 
 test('嵌套目录：子目录里的批注档按 sub 目录读，path 原样保留', async () => {
   const fs = makeFs({
-    'sub/.sidelight/annotations/b.json': store([ann('pending', 'open', '1'), ann('pending', 'wont-fix', '2')]),
+    ['sub/' + annotationPath('b.md')]: store([ann('pending', 'open', '1'), ann('pending', 'wont-fix', '2')]),
   })
   const result = await collectReviewFiles(workspaceOf(fs.root), [node('ws/sub/b.md')])
   assert.deepEqual(result.rows, [{ path: 'ws/sub/b.md', name: 'b.md', open: 1, total: 2 }])
@@ -235,14 +245,14 @@ test('嵌套目录：子目录里的批注档按 sub 目录读，path 原样保�
 
 test('排序：open 降序、同数按 path 升序；全结项的 d.md 不出现', async () => {
   const fs = makeFs({
-    '.sidelight/annotations/b.json': store([ann('pending', 'open', 'b1')]),
-    '.sidelight/annotations/a.json': store([ann('pending', 'open', 'a1')]),
-    '.sidelight/annotations/c.json': store([
+    [annotationPath('b.md')]: store([ann('pending', 'open', 'b1')]),
+    [annotationPath('a.md')]: store([ann('pending', 'open', 'a1')]),
+    [annotationPath('c.md')]: store([
       ann('pending', 'open', 'c1'),
       ann('pending', 'open', 'c2'),
       ann('pending', 'in-progress', 'c3'),
     ]),
-    '.sidelight/annotations/d.json': store([ann('pending', 'resolved', 'd1')]),
+    [annotationPath('d.md')]: store([ann('pending', 'resolved', 'd1')]),
   })
   const result = await collectReviewFiles(workspaceOf(fs.root), [
     node('ws/b.md'),
@@ -284,7 +294,7 @@ test('60 个文件：返回 50 行 + truncated，扫过 60 个', async () => {
 
 test('只读：扫描包含已有批注档的工作区，create / write 都是 0 次', async () => {
   const fs = makeFs({
-    '.sidelight/annotations/a.json': store([ann('pending', 'open')]),
+    [annotationPath('a.md')]: store([ann('pending', 'open')]),
   })
   const result = await collectReviewFiles(workspaceOf(fs.root), [node('ws/a.md')])
   assert.equal(result.rows.length, 1)
@@ -299,8 +309,8 @@ test('空文件列表：rows 0、scanned 0、两个上限都不触发', async ()
 
 test('两个上限可调：maxFiles 1 / maxRows 1 各自生效', async () => {
   const fs = makeFs({
-    '.sidelight/annotations/a.json': store([ann('pending', 'open', 'a1')]),
-    '.sidelight/annotations/b.json': store([ann('pending', 'open', 'b1')]),
+    [annotationPath('a.md')]: store([ann('pending', 'open', 'a1')]),
+    [annotationPath('b.md')]: store([ann('pending', 'open', 'b1')]),
   })
   const files = [node('ws/a.md'), node('ws/b.md')]
   const byFiles = await collectReviewFiles(workspaceOf(fs.root), files, { maxFiles: 1 })
@@ -440,4 +450,20 @@ test('截断提示：60 篇假 FSA 截成 50 行时含「50 篇」；未截断�
   const note = reviewTruncatedNote(result)
   assert.ok(note?.includes('50 篇'), `期望文案含「50 篇」，实际 ${note}`)
   assert.equal(reviewTruncatedNote(resultOf(result.rows, false)), null)
+})
+
+test('在审只读回退唯一匹配的旧批注，歧义文件不串用，新键始终优先', async () => {
+  const fs = makeFs({
+    '唯一.md': '首篇',
+    '同 名.md': '甲',
+    '同-名.markdown': '乙',
+    '同-名.md': '丙',
+    '.sidelight/annotations/唯一.json': store([ann('pending')]),
+    '.sidelight/annotations/同-名.json': store([ann('pending')]),
+    [annotationPath('同-名.md')]: store([ann('pending'), ann('pending', 'in-progress')]),
+  })
+  const docs = ['唯一.md', '同 名.md', '同-名.markdown', '同-名.md'].map(name => node('ws/' + name))
+  const result = await collectReviewFiles(workspaceOf(fs.root), docs)
+  assert.deepEqual(result.rows.map(row => [row.name, row.total]).sort(), [['唯一.md', 1], ['同-名.md', 2]].sort())
+  assert.deepEqual(fs.ops, [])
 })

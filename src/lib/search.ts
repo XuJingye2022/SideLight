@@ -113,6 +113,7 @@ export async function searchWeb(config: SearchConfig, query: string, signal?: Ab
 
   const response = await fetch(request.url, {
     method: 'POST',
+    redirect: 'error',
     headers: request.headers,
     body: request.body,
     signal,

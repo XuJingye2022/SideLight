@@ -28,7 +28,8 @@ function changelogSection() {
     .split(/\r?\n/)
     .filter((line) => line.startsWith('- '))
     .slice(0, 6)
-    .map((line) => line.replace(/^- /, ''))
+    .map((line) => line.replace(/^- /, '').replace(/\]\((?!https?:\/\/|#)([^)]+)\)/g,
+      (_, path) => '](https://github.com/XuJingye2022/SideLight/blob/v' + version + '/docs/' + path + ')'))
 }
 
 const assets = [
@@ -38,7 +39,7 @@ const assets = [
 
 function assetInfo(asset) {
   const path = join(dir, asset.file)
-  if (!existsSync(path)) return { ...asset, bytes: '（待出包）', sha: '（待出包）' }
+  if (dryRun && !existsSync(path)) return { ...asset, bytes: '（待出包）', sha: '（待出包）' }
   const data = readFileSync(path)
   return { ...asset, bytes: String(data.length), sha: createHash('sha256').update(data).digest('hex') }
 }
@@ -55,22 +56,25 @@ function signingStatus() {
 
 const status = signingStatus()
 const signed = status === 'developer-id-notarized'
-const rows = assets.map(assetInfo)
+const available = assets.filter((asset) => existsSync(join(dir, asset.file)))
+if (!dryRun && !available.length) throw new Error('找不到当前版本的安装包，无法生成发布说明。')
+const rows = (available.length ? available : assets).map(assetInfo)
+const hasMac = rows.some((row) => row.file.endsWith('-macos-universal.zip'))
+const hasWindows = rows.some((row) => row.file.endsWith('-win-x64-setup.exe'))
 const updates = changelogSection()
 const hashRows = rows.map((row) => '| ' + row.platform + ' | ' + row.file + ' | ' + row.bytes + ' | ' + row.sha + ' |')
 const noteLine = signed
-  ? '**已签名并公证**（Developer ID）：首次打开通常不需要额外步骤。'
-  : '**未签名、未公证**（ad-hoc 签名）：首次打开需要按下面的步骤操作。'
+  ? 'macOS 安装包已使用 Developer ID 签名并公证。'
+  : 'macOS 安装包采用临时签名（ad hoc），未经过 Apple 公证。'
 const updateLines = updates.length > 0
   ? updates.map((line) => '- ' + line)
   : ['- 见 [CHANGELOG](https://github.com/XuJingye2022/SideLight/blob/main/docs/CHANGELOG.md) 的 ' + version + ' 一节。']
 
 const lines = [
-  '<!-- signing=' + status + '（不要删这行；发布正文用 HTML 注释记录签名状态） -->',
+  ...(hasMac ? ['<!-- signing=' + status + ' -->'] : []),
   '# Sidelight ' + version,
   '',
-  noteLine,
-  '',
+  ...(hasMac ? [noteLine, ''] : []),
   '## 本次更新',
   '',
   ...updateLines,
@@ -83,22 +87,23 @@ const lines = [
   '',
   '## 安装',
   '',
-  '### Windows',
-  '',
-  '1. 下载 `Sidelight-' + version + '-win-x64-setup.exe`，双击安装（per-user，无需管理员，装到 `%LOCALAPPDATA%\\Programs\\Sidelight`）。',
-  '2. SmartScreen 可能提示「Windows 已保护你的电脑」：点「更多信息 → 仍要运行」。',
-  '3. 需要 WebView2 运行时；Windows 11 一般自带，缺失时安装器会给下载指引。',
-  '4. 不想安装就用便携 zip，解压即用。',
-  '5. 卸载在「设置 → 应用」里；卸载不删 `%LOCALAPPDATA%\\Sidelight`。',
-  '',
-  '### macOS',
-  '',
-  '1. 下载 `Sidelight-' + version + '-macos-universal.zip`，解压后把 `Sidelight.app` 拖进「应用程序」。',
-  '2. **macOS 15+**：先双击一次 App（提示里只有「完成」是正常的）→「系统设置 → 隐私与安全性」→「仍要打开」→ 再双击 →「打开」。',
-  '3. **macOS 13–14**：右键（或按住 Control 点）App →「打开」→ 再点「打开」。',
-  '4. 命令行去隔离：`xattr -dr com.apple.quarantine "/Applications/Sidelight.app"`（路径含空格要加引号）。',
-  '5. 每次更新后都要重做一次首次打开步骤；提示「已损坏」时先核对 SHA256 再重试。',
-  '',
+  ...(hasWindows ? [
+    '### Windows',
+    '',
+    '1. 下载 `Sidelight-' + version + '-win-x64-setup.exe`，核对校验和后双击安装。默认安装到 `%LOCALAPPDATA%\\Programs\\Sidelight`，仅供当前用户使用。',
+    '2. 安装包未做代码签名，SmartScreen 可能提示风险。请确认文件来自本次发布。',
+    '3. 安装需要 Microsoft WebView2 运行时。缺失时安装器会停止并提供下载指引。',
+    '4. 卸载可在 Windows「设置 → 应用」中进行。',
+    '',
+  ] : []),
+  ...(hasMac ? [
+    '### macOS',
+    '',
+    '1. 下载 `Sidelight-' + version + '-macos-universal.zip`，核对校验和后解压，把 `Sidelight.app` 拖进「应用程序」。',
+    '2. 需要 macOS 13 或更高版本，支持 Apple Silicon 和 Intel。',
+    ...(!signed ? ['3. 如果首次打开受到系统限制，请核对下载来源和校验和，再查看压缩包中的 README.txt。'] : []),
+    '',
+  ] : []),
   '## 校验',
   '',
   '```bash',
@@ -109,27 +114,23 @@ const lines = [
   '',
   '## 数据与卸载',
   '',
-  '- 最近记录与 WebView 配置：Windows `%LOCALAPPDATA%\\Sidelight`；macOS `~/Library/Application Support/Sidelight`。',
-  '- 草稿、批注、trash：文档同目录 `.sidelight/`。',
-  '- 卸载不删上面这些目录；要彻底清掉请手动删除。',
+  '- Windows 的最近记录默认保存在 `%LOCALAPPDATA%\\Sidelight`，macOS 的最近记录保存在 `~/Library/Application Support/Sidelight`。',
+  '- 文档旁的 `.sidelight/` 可包含草稿、批注和历史版本。卸载应用不会删除这些文档缓存。',
+  '- 桌面工作区中删除的文件可从系统回收站或废纸篓找回。旧版 `.sidelight/trash/` 里的文件仍保留在原处。',
   '',
   '## 未验与已知限制',
   '',
-  '- ' + (signed ? '已签名并公证，但仍无自动更新。' : '未签名、未公证；首次打开需要按步骤操作。'),
-  '- 性能只测了载入：1 MB 载入 1284 ms（旧 5.8–9.3 s），10 KB p95 4.47 ms；**100 KB 与 1 MB 的逐键 p95 未测**，不作为验收依据。',
-  '- 可访问性有 P2 延后项：骨架 `role="dialog"`/`aria-busy`、批注卡 Enter 跳句、正文开头 Tab 回环，本轮不做。',
-  '- macOS 真机运行、真实签名/公证、Intel 实机（含 Rosetta）都未验证；`-macos-universal` 的架构断言只在 CI 跑过。',
-  '- 0.30.1 保存成功后可能残留含正文的草稿：升级到 0.30.2 后，**打开该文档再保存一次**，或手动删 `.sidelight/drafts/`。',
-  '- 没有自动更新；升级要手动下载新包（覆盖安装，数据保留）。',
-  '- Windows 不关联 `.md` 默认程序（安装时可选加入「打开方式」）。',
-  '- 公式渲染依赖 KaTeX，首次渲染时才加载；离线时可能加载失败。',
-  '- 详见 [README 的「现在不能做什么」](https://github.com/XuJingye2022/SideLight#现在不能做什么)。',
+  '- 暂无自动更新。升级请下载新版本。',
+  '- Windows 安装时可选择将 Sidelight 加入「打开方式」，不会自动更改 Markdown 的默认应用。',
+  '- 无法使用系统回收站时，应用会保留原文件。浏览器文件接口无法保证跨进程的原子写入。',
+  '- AI 核查依据搜索结果摘要，仍需作者核对原文。真实模型和搜索服务的回答质量未验证。',
+  '- 富文本保存可能调整 Markdown 格式。需要保留引用式链接定义时，请在源码模式下编辑。',
   '',
 ]
 
 const notes = lines.join('\n')
-if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
 if (!dryRun) {
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
   writeFileSync(outFile, notes)
   console.log('release notes: ' + outFile)
 }

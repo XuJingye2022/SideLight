@@ -187,7 +187,7 @@ export function loadSettings(): Settings {
       savedPrompt.trim().length === 0 || (savedVersion < 3 && legacyDefault) ? DEFAULT_USER_PROMPT : savedPrompt
     return {
       baseUrl: parsed.baseUrl?.trim() || DEFAULT_SETTINGS.baseUrl,
-      apiKey: parsed.apiKey ?? '',
+      apiKey: parsed.baseUrl?.trim() ? parsed.apiKey ?? '' : '',
       model: parsed.model?.trim() || DEFAULT_SETTINGS.model,
       fontSize: clampFontSize(parsed.fontSize ?? DEFAULT_SETTINGS.fontSize),
       // 旧存档没有这个键：读出来必须是 100，不能把整页放大成别倍
@@ -229,4 +229,30 @@ export function saveSettings(settings: Settings): void {
 
 export function hasKey(settings: Settings): boolean {
   return settings.apiKey.trim().length > 0
+}
+
+/** 凭证只跟随同源模型地址和同一搜索服务。换服务后须重新输入。 */
+export function updateProviderSettings(current: Settings, patch: Partial<Settings>): Settings {
+  const next = { ...current, ...patch }
+  if (next.searchProvider !== current.searchProvider) next.searchApiKey = ''
+  if (next.baseUrl !== current.baseUrl) {
+    try {
+      const old = new URL(current.baseUrl)
+      const target = new URL(next.baseUrl)
+      if (old.origin !== target.origin || target.origin === 'null') next.apiKey = ''
+    } catch {
+      next.apiKey = ''
+    }
+  }
+  return next
+}
+
+export function validModelAddress(address: string): boolean {
+  try {
+    const target = new URL(address)
+    return (target.protocol === 'https:' || target.protocol === 'http:') &&
+      !target.username && !target.password && !target.search && !target.hash
+  } catch {
+    return false
+  }
 }

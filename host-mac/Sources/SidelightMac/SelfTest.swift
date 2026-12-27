@@ -81,6 +81,14 @@ enum SelfTest {
             check("GET /__doc 不含完整路径", false)
         }
 
+        check("三端缓存键向量一致", CacheKey.of("周记.md") == "周记~fea43d6127e26868" &&
+              CacheKey.of("甲📝.md") == "甲~182fcaa26da94c1c" &&
+              CacheKey.of("屏幕 截图（2）.markdown") == "屏幕-截图-2~4cd39f347610d9d9")
+        let (noteStatus, _, noteBody) = get("/__annotations")
+        let notes = (try? JSONSerialization.jsonObject(with: Data(noteBody.utf8))) as? [String: Any]
+        check("GET /__annotations 可以读取批注或空列表", noteStatus == 200 &&
+              (notes?["annotations"] is [Any] || notes?["text"] is String))
+
         let (recentStatus, _, recentBody) = get("/__recent")
         let recentJSON = (try? JSONSerialization.jsonObject(with: Data(recentBody.utf8))) as? [String: Any]
         let recentVersion = recentJSON?["v"] as? Int

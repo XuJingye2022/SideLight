@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
+import { getSchema } from '@tiptap/core'
+import { DOMSerializer } from '@tiptap/pm/model'
 import { MarkdownManager } from '@tiptap/markdown'
 import { StarterKit } from '@tiptap/starter-kit'
 
@@ -202,4 +204,13 @@ test('围栏与行内代码里的规范形一个字节都不动（既有口径�
   const fenced = '```\n' + IMG('320') + '\n```\n'
   assert.equal(escapeHtmlForParse(fenced), fenced)
   assert.equal(escapeHtmlForParse('用 `' + IMG('320') + '` 表示图片。'), '用 `' + IMG('320') + '` 表示图片。')
+})
+
+test('预览、HTML 与复制共用的图片 DOM 序列化保留宽度', () => {
+  const schema = getSchema([StarterKit, ResolvingImage])
+  const image = schema.nodes.image.create({ src: 'assets/a.png', alt: 'a', width: '240' })
+  const spec = DOMSerializer.nodesFromSchema(schema).image(image)
+  assert.ok(Array.isArray(spec))
+  assert.equal(spec[0], 'img')
+  assert.equal(spec[1].width, '240')
 })

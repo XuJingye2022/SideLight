@@ -28,7 +28,7 @@ type Props = {
   onNewFile: () => void
   onNewFolder: () => void
   onRefresh: () => void
-  onDeleteFile: (file: WorkspaceFileNode) => void
+  onDeleteFile: (file: WorkspaceFileNode, choice: 'clean' | 'save' | 'discard') => void
   onBeforeRename: () => Promise<void>
   onRenameFile: (file: WorkspaceFileNode, newName: string) => void
   dirtyPath?: string | null
@@ -639,9 +639,9 @@ export function FileTree({
           onAskDelete={(file) => setDeleteTarget(file)}
           onCancelDelete={() => setDeleteTarget(null)}
           deleteIsDirty={Boolean(deleteTarget && dirtyPath === deleteTarget.path)}
-          onConfirmDelete={(file) => {
+          onConfirmDelete={(file, choice) => {
             setDeleteTarget(null)
-            onDeleteFile(file)
+            onDeleteFile(file, choice)
           }}
         />
       </Suspense>

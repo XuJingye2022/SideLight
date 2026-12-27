@@ -48,7 +48,8 @@ test('MarginRail.tsx：对话清空按文档身份——RailChat 以 key={docKey
   assert.equal(count(railSource, 'key={docKey}'), 1, 'RailChat 必须以 key={docKey} 挂载，换篇才真的清空')
   const mount = sliceFrom(railSource, 'key={docKey}', 400)
   assert.ok(mount.includes('getChatSource={getChatSource}'), 'docKey 要挂在对话面板上（后面紧跟它的 props）')
-  assert.ok(!railSource.includes('}, [docKey])'), '旧 effect 清空已删，别留第二份判据')
+  assert.ok(!railSource.includes('setTurns('), '聊天历史只由 RailChat 管理')
+  assert.match(railSource, /setDrafts\(\{\}\); setOpenThread\(null\) \}, \[docKey\]/, '换篇时清空批注追问草稿')
 })
 
 test('MarginRail.tsx：面板清空 effect 仍依赖 [docName]（第 119 轮 B-249 不回归）', () => {

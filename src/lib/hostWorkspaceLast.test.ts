@@ -149,6 +149,15 @@ test('hostError 保留原始宿主错误码 hostCode（name/message 仍与既有
   assert.equal((hostError('IO') as Error & { hostCode?: string }).hostCode, 'IO')
 })
 
+test('Windows WebView2 消息入口把恢复与更新上次工作区的请求交给 HandleWorkspaceMessage', () => {
+  const cs = readFileSync('host/Program.cs', 'utf8')
+  const guard = cs.match(/if\s*\(([^()]+)\)\s*\{\s*HandleWorkspaceMessage\(senderCore, type, msg\);/)?.[1]
+  assert.ok(guard, '找不到 Windows 工作区消息分发条件')
+  const allowed = [...guard.matchAll(/type\s*==\s*"([^"]+)"/g)].map((match) => match[1])
+  const missing = ['workspace-restore-last', 'workspace-touch'].filter((type) => !allowed.includes(type))
+  assert.deepEqual(missing, [], 'Windows 工作区消息分发入口缺少请求类型')
+})
+
 test('静态门：Windows / macOS 宿主都实现 last 独立记录、restore-last 与 touch（macOS 未编译）', () => {
   const cs = readFileSync('host/Program.cs', 'utf8')
   const swift = readFileSync('host-mac/Sources/SidelightMac/Workspace.swift', 'utf8')

@@ -3,6 +3,7 @@ import { mkdir, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { spawn } from 'node:child_process'
 import { chromium } from 'playwright-core'
+import { cacheKey } from '../src/lib/cache.ts'
 
 const URL = process.env.SIDELIGHT_URL ?? 'http://localhost:5173'
 const CDP = process.env.SIDELIGHT_CDP ?? 'http://127.0.0.1:9222'
@@ -538,18 +539,7 @@ if (existsSync(hostExe)) {
   const sample = join(sampleDir, longName)
   await writeFile(sample, '# 草稿样本\n\n原文。\n', 'utf8')
 
-  // 与 host/Program.cs 的 CacheKey 相同：>40 取前 36 去尾 - + '-' + FNV-1a(UTF-8)&0xFFFF
-  const expectedKey = (() => {
-    const body = longName.slice(0, longName.lastIndexOf('.'))
-    const cleaned = body.replace(/[^a-zA-Z0-9\u4e00-\u9fa5_-]/g, '-').replace(/-+/g, '-').replace(/^-+|-+$/g, '')
-    const bytes = new TextEncoder().encode(cleaned)
-    let hash = 2166136261
-    for (const byte of bytes) {
-      hash ^= byte
-      hash = Math.imul(hash, 16777619)
-    }
-    return `${cleaned.slice(0, 36).replace(/-+$/, '')}-${(hash & 0xffff).toString(16).padStart(4, '0')}`
-  })()
+  const expectedKey = cacheKey(longName)
 
   const spawnHost = () =>
     spawn(hostExe, [sample], {
@@ -585,7 +575,7 @@ if (existsSync(hostExe)) {
     if (existsSync(draftPath)) {
       const text = readFileSync(draftPath, 'utf8')
       check('T1 宿主段草稿内容一致', text.includes('宿主草稿') && !text.includes('\r'), JSON.stringify(text.slice(0, 40)))
-      check('T1 宿主段草稿键不撞（长度 >40 带哈希）', /^.{36}-[0-9a-f]{4}$/.test(expectedKey), expectedKey)
+      check('T1 宿主段草稿键包含完整文件名的指纹', /^.{20}~[0-9a-f]{16}$/.test(expectedKey), expectedKey)
     }
     await hostBrowser.close()
     child.kill()

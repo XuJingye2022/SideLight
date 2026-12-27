@@ -474,3 +474,24 @@ test('粘贴规则：末尾一对与 typedMatch 一致；光标没停在收尾�
     { index: 0, text: '==红==', replaceWith: '红' },
   ])
 })
+
+test('内部复制的三种行内标记和转义等号都有对应的粘贴规则', () => {
+  const parser = (name: string) => {
+    const config = markNamed(name).config as unknown as {
+      parseHTML: () => Array<{ tag: string; getAttrs: (element: { textContent: string }) => unknown }>
+    }
+    return config.parseHTML()[0]
+  }
+  for (const [name, css] of [['eqHighlight', 'sl-eq'], ['caretSup', 'sl-sup'], ['tildeSub', 'sl-sub']]) {
+    const rule = parser(name)
+    assert.equal(rule.tag, 'span.' + css)
+    enabled = true
+    assert.deepEqual(rule.getAttrs({ textContent: '甲' }), {})
+    enabled = false
+    assert.equal(rule.getAttrs({ textContent: '甲' }), false)
+  }
+  const escaped = parser('eqEscaped')
+  assert.equal(escaped.tag, 'span.sl-eq-escaped')
+  assert.equal(escaped.getAttrs({ textContent: '正文' }), false)
+  assert.notDeepEqual(escaped.getAttrs({ textContent: '=' }), escaped.getAttrs({ textContent: '=' }))
+})

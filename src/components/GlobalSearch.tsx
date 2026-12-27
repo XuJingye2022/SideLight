@@ -7,7 +7,7 @@ import { useDialogFocus } from './useDialogFocus.ts'
 type Props = {
   /** 工作区里全部 Markdown 文件（顺序与文件树一致） */
   files: WorkspaceFileNode[]
-  onOpen: (hit: SearchHit, query: string) => void
+  onOpen: (hit: SearchHit, query: string, snapshot: string) => void
   onClose: () => void
 }
 
@@ -20,7 +20,7 @@ export function GlobalSearch({ files, onOpen, onClose }: Props) {
   useDialogFocus(true, dialogRef)
 
   const [query, setQuery] = useState('')
-  const [hits, setHits] = useState<SearchHit[]>([])
+  const [hits, setHits] = useState<Array<SearchHit & { snapshot: string; term: string }>>([])
   const [note, setNote] = useState('输入关键词后按回车，搜索整个工作区')
   const [busy, setBusy] = useState(false)
   const [searched, setSearched] = useState(false)
@@ -49,7 +49,8 @@ export function GlobalSearch({ files, onOpen, onClose }: Props) {
       if (report.truncated) parts.push('只显示前 200 处')
       if (collected.skipped > 0) parts.push(`跳过 ${collected.skipped} 个读不到或超过 1 MiB 的文件`)
       if (collected.capped) parts.push('文件太多，只搜了前 200 个')
-      setHits(report.hits)
+      const snapshots = new Map(collected.docs.map((doc) => [doc.path, doc.text]))
+      setHits(report.hits.map((hit) => ({ ...hit, term: needle, snapshot: snapshots.get(hit.path)! })))
       setSearched(true)
       setNote(parts.join('；'))
     } finally {
@@ -71,7 +72,7 @@ export function GlobalSearch({ files, onOpen, onClose }: Props) {
       >
         <h2 id="global-search-title">全局搜索</h2>
         <p className="dialog-note">
-          在工作区的 Markdown 文件里查找。结果行是「相对路径:行号」；点一条打开文件并跳到查找条。
+          在工作区的 Markdown 文件里查找。结果行是「相对路径:行号:列号」；点一条打开文件并定位到匹配处。
         </p>
 
         <div className="global-search-row">
@@ -82,6 +83,7 @@ export function GlobalSearch({ files, onOpen, onClose }: Props) {
             aria-label="全局搜索关键词"
             onChange={(event) => setQuery(event.target.value)}
             onKeyDown={(event) => {
+              if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
               if (event.key === 'Enter') {
                 event.preventDefault()
                 void run()
@@ -109,11 +111,11 @@ export function GlobalSearch({ files, onOpen, onClose }: Props) {
                 <button
                   type="button"
                   className="global-search-hit"
-                  title={`${hit.path}:${hit.line}`}
-                  onClick={() => onOpen(hit, query.trim())}
+                  title={`${hit.path}:${hit.line}:${hit.column}`}
+                  onClick={() => onOpen(hit, hit.term, hit.snapshot)}
                 >
                   <span className="global-search-path">
-                    {relativePath(hit.path)}:{hit.line}
+                    {relativePath(hit.path)}:{hit.line}:{hit.column}
                   </span>
                   <span className="global-search-snippet">{hit.snippet}</span>
                 </button>

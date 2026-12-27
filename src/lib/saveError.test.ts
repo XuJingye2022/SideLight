@@ -233,7 +233,7 @@ test('performSaveAs 自己不挂「另存为」（点它只会再开一次选择
 
 test('performCommit 失败写草稿兜底（ref 绕开声明顺序）', () => {
   assert.ok(
-    appSource.includes('void writeDraftFallbackRef.current(normalized)'),
+    appSource.includes('void writeDraftFallbackRef.current(contentRef.current())'),
     '手动保存失败没写草稿：正文只剩内存一份',
   )
   assert.ok(
@@ -274,7 +274,7 @@ test('新建恒先试建文件，失败才转「命名 + 另存为」', () => {
   const end = appSource.indexOf('const newFileInWorkspace = useCallback(')
   assert.ok(start >= 0 && end > start, '找不到 createWorkspaceFile 的范围')
   const block = appSource.slice(start, end)
-  const createAt = block.indexOf('getFileHandle(')
+  const createAt = block.indexOf('createFreshFile(root, name)')
   const namingAt = block.indexOf('newDocumentForNaming()')
   assert.ok(createAt >= 0, '新建不试写：已开文件夹时新建不会落在文件夹里')
   assert.ok(namingAt > createAt, '试建必须排在命名流程之前')
@@ -450,7 +450,7 @@ test('issue #2：失败 / 格式损失 / 取消 / 无法确认落点的提示仍
   assert.ok(autoSave.includes('if (losses.length > 0)'), '自动保存的格式损失门丢了')
   assert.ok(autoSave.includes("setAutoSaveState('manual')"), '自动保存遇到损失时没提示「需手动保存」')
 
-  const failureBanner = sliceBetween(appSource, '{saveError && (', '{hostDoc && hostDoc.writable === false')
+  const failureBanner = sliceBetween(appSource, '{saveError && !externalChange && (', '{hostDoc && hostDoc.writable === false')
   assert.ok(failureBanner.includes('role="alert"'), '宿主保存失败横幅不再是 alert')
   assert.ok(failureBanner.includes('重试') && failureBanner.includes('另存为'), '宿主保存失败横幅缺少重试/另存为按钮')
   assert.ok(

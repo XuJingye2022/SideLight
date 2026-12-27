@@ -71,8 +71,10 @@ enum DocCodec {
         var isDir: ObjCBool = false
         guard fm.fileExists(atPath: path, isDirectory: &isDir), !isDir.boolValue else { throw HostError.fileGone }
         let size = DocCodec.size(path)
+        let before = DocCodec.mtime(path)
         if size > 32 * 1024 * 1024 { throw HostError.tooLarge }
         guard let data = fm.contents(atPath: path) else { throw HostError.fileGone }
+        guard data.count == size, DocCodec.mtime(path) == before else { throw HostError.pathChanged }
         let (text, encoding, bom) = try DocCodec.decode(data)
         for scalar in text.unicodeScalars where scalar.value == 0 { throw HostError.encoding }
 
@@ -96,7 +98,7 @@ enum DocCodec {
             endsWithNewline: text.hasSuffix("\n"),
             lineCount: normalized.components(separatedBy: "\n").count,
             size: size,
-            mtime: DocCodec.mtime(path),
+            mtime: before,
             text: normalized,
             lineEols: eols
         )
@@ -182,6 +184,14 @@ extension String {
 
 enum CacheKey {
     static func of(_ fileName: String) -> String {
+        var hash: UInt64 = 14695981039346656037
+        for byte in fileName.utf8 {
+            hash = (hash ^ UInt64(byte)) &* 1099511628211
+        }
+        return String(clean(fileName).prefix(20)) + "~" + String(format: "%016llx", hash)
+    }
+
+    private static func clean(_ fileName: String) -> String {
         var name = (fileName as NSString).lastPathComponent
         if let dot = name.lastIndex(of: "."), dot != name.startIndex {
             name = String(name[..<dot])
@@ -195,8 +205,13 @@ enum CacheKey {
         }
         while cleaned.contains("--") { cleaned = cleaned.replacingOccurrences(of: "--", with: "-") }
         cleaned = cleaned.trimmingCharacters(in: CharacterSet(charactersIn: "-"))
-        if cleaned.isEmpty { return "untitled" }
+        return cleaned.isEmpty ? "untitled" : cleaned
+    }
+
+    static func old(_ fileName: String, truncated: Bool) -> String {
+        let cleaned = clean(fileName)
         if cleaned.count <= 40 { return cleaned }
+        if truncated { return String(cleaned.prefix(40)).trimmingCharacters(in: CharacterSet(charactersIn: "-")) }
         let head = String(cleaned.prefix(36)).trimmingCharacters(in: CharacterSet(charactersIn: "-"))
         return head + "-" + fnv1a4(cleaned)
     }
@@ -313,7 +328,12 @@ final class HostStore {
     func docJSON() -> [String: Any]? {
         lock.lock(); defer { lock.unlock() }
         guard let meta = meta else { return nil }
-        return [
+        return payload(meta)
+    }
+
+    private func payload(_ meta: DocMeta) -> [String: Any] {
+        var doc: [String: Any] = [
+            "docId": Self.stableId(meta.path),
             "v": 1,
             "ok": true,
             "fileName": meta.fileName,
@@ -327,6 +347,41 @@ final class HostStore {
             "readOnly": !fm.isWritableFile(atPath: meta.path),
             "text": meta.text,
         ]
+        if let last = MacWorkspaceStore.shared.snapshotLast() {
+            let prefix = last.root.hasSuffix("/") ? last.root : last.root + "/"
+            let full = URL(fileURLWithPath: meta.path).standardizedFileURL.path
+            if full.hasPrefix(prefix) {
+                let path = String(full.dropFirst(prefix.count))
+                if MacWorkspace.resolve(root: last.root, rel: path, allowRoot: false).path == full {
+                    doc["workspaceToken"] = last.token
+                    doc["workspacePath"] = path
+                }
+            }
+        }
+        return doc
+    }
+
+    func reload(docId: String) throws -> [String: Any] {
+        lock.lock(); defer { lock.unlock() }
+        guard let path = currentPath, Self.stableId(path) == docId else { throw HostError.pathChanged }
+        let fresh = try DocCodec.readDoc(path: path)
+        guard fresh.text.utf16.count <= 6 * 1024 * 1024 else { throw HostError.tooLarge }
+        let doc = payload(fresh)
+        meta = fresh
+        return doc
+    }
+
+    func forget() {
+        lock.lock(); defer { lock.unlock() }
+        currentPath = nil
+        meta = nil
+    }
+
+    // APFS 支持区分大小写，同目录两篇仅大小写不同的文件也要保留各自的位置。
+    static func stableId(_ path: String) -> String {
+        let normalized = URL(fileURLWithPath: path).standardizedFileURL.path
+        let digest = SHA256.hash(data: Data(normalized.utf8))
+        return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
     }
 
     var hasDoc: Bool {
@@ -354,18 +409,28 @@ final class HostStore {
 
     // MARK: drafts
 
-    func draftPath() -> String? {
+    private enum CacheFile {
+        case draft, annotations
+
+        var folder: String { self == .draft ? "drafts" : "annotations" }
+        var suffix: String { self == .draft ? "md" : "json" }
+        var maxBytes: Int { self == .draft ? 6 * 1024 * 1024 : 512 * 1024 }
+    }
+
+    private func cachePath(_ kind: CacheFile) -> String? {
         guard let path = currentPath else { return nil }
         let dir = (path as NSString).deletingLastPathComponent
         let key = CacheKey.of((path as NSString).lastPathComponent)
-        let drafts = (dir as NSString).appendingPathComponent(".sidelight/drafts")
-        return (drafts as NSString).appendingPathComponent("\(key).md")
+        return (dir as NSString).appendingPathComponent(".sidelight/\(kind.folder)/\(key).\(kind.suffix)")
     }
 
-    func saveDraft(text: String) -> (String?, Int64, Int) {
+    func saveDraft(text: String) -> (String?, Int64, Int) { saveCache(.draft, text: text) }
+    func saveAnnotations(text: String) -> (String?, Int64, Int) { saveCache(.annotations, text: text) }
+
+    private func saveCache(_ kind: CacheFile, text: String) -> (String?, Int64, Int) {
         lock.lock(); defer { lock.unlock() }
-        guard let path = draftPath() else { return ("NO_PATH", 0, 0) }
-        if text.utf8.count > 6 * 1024 * 1024 { return ("TOO_LARGE", 0, 0) }
+        guard let path = cachePath(kind) else { return ("NO_PATH", 0, 0) }
+        if text.utf8.count > kind.maxBytes { return ("TOO_LARGE", 0, 0) }
         do {
             try fm.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
             try Data(text.utf8).write(to: URL(fileURLWithPath: path), options: .atomic)
@@ -377,15 +442,50 @@ final class HostStore {
 
     func clearDraft() -> String? {
         lock.lock(); defer { lock.unlock() }
-        guard let path = draftPath() else { return "NO_PATH" }
-        try? fm.removeItem(atPath: path)
+        guard let path = cachePath(.draft) else { return "NO_PATH" }
+        do {
+            if fm.fileExists(atPath: path) { try fm.removeItem(atPath: path) }
+            if readableCache(.draft) != nil {
+                try Data().write(to: URL(fileURLWithPath: path + ".dismissed"), options: .atomic)
+            }
+            return nil
+        } catch {
+            return "IO"
+        }
+    }
+
+    private func readableCache(_ kind: CacheFile) -> String? {
+        guard let fresh = cachePath(kind), let source = currentPath else { return nil }
+        if fm.fileExists(atPath: fresh) { return fresh }
+        let name = (source as NSString).lastPathComponent
+        let directory = (source as NSString).deletingLastPathComponent
+        for truncated in [false, true] {
+            let key = CacheKey.old(name, truncated: truncated)
+            let path = ((fresh as NSString).deletingLastPathComponent as NSString).appendingPathComponent("\(key).\(kind.suffix)")
+            guard fm.fileExists(atPath: path) else { continue }
+            if fm.fileExists(atPath: fresh + ".dismissed") { return nil }
+            guard let children = try? fm.contentsOfDirectory(atPath: directory), children.contains(name) else { return nil }
+            for other in children where other != name {
+                if [false, true].contains(where: { CacheKey.old(other, truncated: $0).lowercased() == key.lowercased() }) {
+                    return nil
+                }
+            }
+            return path
+        }
         return nil
     }
 
-    func draftJSON() -> [String: Any]? {
+    func draftJSON() -> [String: Any]? { cacheJSON(.draft) ?? ["v": 1, "exists": false] }
+
+    func annotationsJSON() -> [String: Any] {
+        cacheJSON(.annotations) ?? ["v": 2, "annotations": [Any](), "notes": [Any]()]
+    }
+
+    private func cacheJSON(_ kind: CacheFile) -> [String: Any]? {
         lock.lock(); defer { lock.unlock() }
-        guard let path = draftPath(), let data = fm.contents(atPath: path) else { return ["v": 1, "exists": false] }
-        guard let text = String(data: data, encoding: .utf8) else { return ["v": 1, "exists": false] }
+        guard let path = readableCache(kind), DocCodec.size(path) <= kind.maxBytes,
+              let data = fm.contents(atPath: path), data.count <= kind.maxBytes,
+              let text = String(data: data, encoding: .utf8) else { return nil }
         return ["v": 1, "exists": true, "mtime": DocCodec.mtime(path), "size": data.count, "text": text]
     }
 

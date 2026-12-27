@@ -54,8 +54,10 @@ type Props = {
   unresolved: number
   /** 全文总评与未定位批注，不写正文 */
   docNotes?: DocNote[]
-  /** 没配 API Key，批注是本地模拟生成的 */
-  simulated: boolean
+  modelReady: boolean
+  onConfigure: () => void
+  onStopDiscussion: () => void
+  onStopChecks: () => void
   /** 卡片区需要为「整体评价」面板让出的高度（栏内 px）；0 表示不需要 spacer */
   railSpace: number
   /** 右侧页签：对话 / 批注（第 94 轮 B-221）。默认「批注」 */
@@ -132,7 +134,10 @@ export function MarginRail({
   analyzing,
   unresolved,
   docNotes = [],
-  simulated,
+  modelReady,
+  onConfigure,
+  onStopDiscussion,
+  onStopChecks,
   onClose,
   railWidth,
   onResize,
@@ -175,7 +180,12 @@ export function MarginRail({
     // 第 140 轮 A1：卡片按正文位置升序（分析流回来的顺序不保证），与 App 的 tops 排布同一口径
     .sort((left, right) => left.from - right.from)
   const [openThread, setOpenThread] = useState<string | null>(null)
-  const [draft, setDraft] = useState('')
+  const [drafts, setDrafts] = useState<Record<string, string>>({})
+  const draft = openThread ? drafts[openThread] ?? '' : ''
+  function setDraft(value: string) {
+    if (openThread) setDrafts(previous => ({ ...previous, [openThread]: value }))
+  }
+  useEffect(() => { setDrafts({}); setOpenThread(null) }, [docKey])
   const [overallOpen, setOverallOpen] = useState(true)
 
   /* ---------- 对话页签（第 96 轮 B-223） ---------- */
@@ -431,7 +441,7 @@ export function MarginRail({
         <div className="rail-goal">
           <span className="rail-goal-label">我的理解</span>
           <span className="rail-goal-text">{goal.replace(/^我判断这段的意图是[：:]\s*/, '')}</span>
-          <button type="button" className="rail-goal-retry" onClick={onGoalRetry}>
+          <button type="button" className="rail-goal-retry" disabled={analyzing || !modelReady} onClick={onGoalRetry}>
             判错了，重来
           </button>
         </div>
@@ -439,11 +449,14 @@ export function MarginRail({
 
       {unresolved > 0 && (
         <p className="rail-notice">
-          {simulated ? '这段太短，选中一段正文再试。' : `${unresolved} 条引文没找到，已收进整体评价。`}
+          {`${unresolved} 条引文没找到，已收进整体评价。`}
         </p>
       )}
 
-      {simulated && <p className="rail-notice-mock">未配置 API Key，下面是本地模拟批注，不调用模型</p>}
+      {Object.values(verifyStates).includes('verifying') && (
+        <button type="button" className="link-button" onClick={onStopChecks}>停止核对</button>
+      )}
+      {!modelReady && <button type="button" className="link-button" onClick={onConfigure}>配置模型以分析和追问</button>}
 
       {pending.length === 0 && !analyzing && (
         <div className="rail-empty">
@@ -458,7 +471,7 @@ export function MarginRail({
           ref={(node) => registerRef(annotation.id, node)}
           className={`note note-${annotation.kind}${activeId === annotation.id ? ' is-active' : ''}${
             isClosedReview(annotation) ? ' is-closed' : ''
-          }${simulated ? ' is-simulated' : ''}`}
+          }`}
           style={{ top: `${tops[annotation.id] ?? 0}px` }}
           // 第 86 轮 B-141：卡片自己成为一个 Tab 站，读屏拿到「第 N 处 + 类型 + 引文」
           tabIndex={0}
@@ -475,9 +488,8 @@ export function MarginRail({
         >
           <header className="note-head">
             <span className={`note-kind note-kind-${annotation.kind}`}>
-              {annotation.kind === 'revision' ? '修订' : '评价'}
+              {annotation.selectionQuery ? '搜索' : annotation.kind === 'revision' ? '修订' : '评价'}
             </span>
-            {simulated && <span className="note-kind note-kind-mock">模拟</span>}
             {/* 五档紧急度：原生 select 自带键盘与读屏支持，底色由 class 给。
                 click 必须 stopPropagation——冒泡到卡片会调 onFocusNote 改正文选区 */}
             <span className="note-field-label" aria-hidden="true">紧急度</span>
@@ -523,7 +535,7 @@ export function MarginRail({
               <span className="diff-arrow">→</span>
               <span className="diff-new">{annotation.replacement}</span>
             </div>
-          ) : (
+          ) : !annotation.selectionQuery && (
             <p className="note-quote">“{annotation.quote}”</p>
           )}
 
@@ -563,6 +575,7 @@ export function MarginRail({
               type="button"
               className={openThread === annotation.id ? 'is-on' : ''}
               onClick={() => {
+                if (!modelReady) { onConfigure(); return }
                 setOpenThread(openThread === annotation.id ? null : annotation.id)
                 onRequestLayout()
               }}
@@ -590,10 +603,11 @@ export function MarginRail({
             )}
           </footer>
 
+          {annotation.verification && <p className="note-text" role="status">{annotation.verification}</p>}
           {annotation.sources && annotation.sources.length > 0 && (
             <>
               <ul className="sources">
-                {annotation.sources.map((source) => {
+                {annotation.sources.map((source, sourceIndex) => {
                   const domain = externalDomain(source.url) || source.title
                   const open = (event: ReactMouseEvent) => {
                     // 冒泡到卡片会触发 onFocusNote 改正文选区；打开外链是独立动作
@@ -603,7 +617,7 @@ export function MarginRail({
                   return (
                     <li key={source.url}>
                       <button type="button" className="source-title" onClick={open}>
-                        {source.title}
+                        {sourceIndex + 1}. {source.title}
                       </button>
                       <button
                         type="button"
@@ -617,32 +631,33 @@ export function MarginRail({
                   )
                 })}
               </ul>
-              <button
+              {modelReady && <button
                 type="button"
                 className="link-button"
-                disabled={discussingId === annotation.id}
+                disabled={discussingId !== null}
                 onClick={(event) => {
                   event.stopPropagation()
                   onRefine(annotation)
                   onRequestLayout()
                 }}
               >
-                让侧灯按这些出处重写核实
-              </button>
+                结合这些出处继续讨论
+              </button>}
             </>
           )}
 
           {openThread === annotation.id && (
             <div className="thread-input" onClick={(event) => event.stopPropagation()}>
+              {discussingId === annotation.id && <button type="button" onClick={onStopDiscussion}>停止</button>}
               <input
                 ref={threadInputRef}
                 value={draft}
                 placeholder="就这条批注追问一句…"
                 onChange={(event) => setDraft(event.target.value)}
                 onKeyDown={(event) => {
-                  if (event.key !== 'Enter') return
+                  if (event.key !== 'Enter' || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
                   event.preventDefault()
-                  if (draft.trim().length === 0 || discussingId === annotation.id) return
+                  if (draft.trim().length === 0 || discussingId !== null || !modelReady) return
                   onDiscuss(annotation, draft.trim())
                   setDraft('')
                   onRequestLayout()
@@ -650,7 +665,7 @@ export function MarginRail({
               />
               <button
                 type="button"
-                disabled={discussingId === annotation.id || draft.trim().length === 0}
+                disabled={discussingId !== null || !modelReady || draft.trim().length === 0}
                 onClick={() => {
                   // 第 134 轮 A1（B-264）：追问的「发送」点完也置灰；先移焦到输入框并记下这条线程
                   threadInputRef.current?.focus()
@@ -718,7 +733,8 @@ export function MarginRail({
             <RailChat
               key={docKey}
               settings={settings}
-              simulated={simulated}
+              modelReady={modelReady}
+              onConfigure={onConfigure}
               tabActive={railTab === 'chat'}
               analyzing={analyzing}
               canGenerate={canGenerate}

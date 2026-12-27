@@ -28,8 +28,8 @@ export const HOST_WORKSPACE_TIMEOUT_MS = 30_000
 /** 宿主会话只存 token + 显示名 + 打开的文件在树里的路径（不含宿主绝对路径）。 */
 export const HOST_WORKSPACE_SESSION_KEY = 'sidelight.hostWorkspace.v1'
 
-export type HostWorkspaceInfo = { token: string; name: string }
-export type HostWorkspaceSession = { token: string; name: string; path: string }
+export type HostWorkspaceInfo = { token: string; name: string; workspaceId?: string }
+export type HostWorkspaceSession = HostWorkspaceInfo & { path: string }
 /** `workspace-restore-last` 的页面侧结果：last 记录在宿主，不依赖 localStorage 或最近 8 个 token。 */
 export type RestoreLastHostWorkspaceResult =
   | ({ ok: true } & HostWorkspaceSession)
@@ -125,6 +125,8 @@ function concatBytes(chunks: Uint8Array[], total: number): Uint8Array<ArrayBuffe
 const HOST_ERRORS: Record<string, { name: string; message: string }> = {
   CANCELLED: { name: 'AbortError', message: '已取消选择文件夹。' },
   NOT_FOUND: { name: 'NotFoundError', message: '这个位置已经不存在。' },
+  PATH_CHANGED: { name: 'InvalidModificationError', message: '文件已在其他地方改动，未写入。' },
+  RECYCLE_UNAVAILABLE: { name: 'NotSupportedError', message: '无法移到系统回收站，请在系统文件管理器中处理。' },
   EXISTS: { name: 'InvalidModificationError', message: '目标已存在，没有覆盖它。' },
   NOT_A_DIRECTORY: { name: 'TypeMismatchError', message: '同名位置不是文件夹。' },
   NOT_A_FILE: { name: 'TypeMismatchError', message: '同名位置不是文件。' },
@@ -164,7 +166,7 @@ export function hostError(code: string, message?: string): Error {
 }
 
 /** 取 hostError 留下的原始宿主错误码；不是宿主错误返回 null。 */
-function hostErrorCode(error: unknown): string | null {
+export function hostErrorCode(error: unknown): string | null {
   if (!error || typeof error !== 'object') return null
   const code = (error as { hostCode?: unknown }).hostCode
   return typeof code === 'string' ? code : null
@@ -275,7 +277,11 @@ function readWorkspaceInfo(reply: HostReply): HostWorkspaceInfo | null {
   const token = typeof reply.token === 'string' ? reply.token.trim() : ''
   const rawName = typeof reply.name === 'string' ? reply.name.trim() : ''
   if (!token || token.length > 128) return null
-  return { token, name: rawName || '工作区' }
+  const info: HostWorkspaceInfo = { token, name: rawName || '工作区' }
+  if (typeof reply.workspaceId === 'string' && /^[a-f0-9]{16,64}$/.test(reply.workspaceId)) {
+    info.workspaceId = reply.workspaceId
+  }
+  return info
 }
 
 /**
@@ -326,7 +332,7 @@ export async function restoreLastHostWorkspace(
     const info = readWorkspaceInfo(reply)
     if (!info) return { ok: false, reason: 'failed' }
     const rawPath = typeof reply.path === 'string' ? reply.path : ''
-    return { ok: true, token: info.token, name: info.name, path: isValidHostRelativePath(rawPath) ? rawPath : '' }
+    return { ok: true, ...info, path: isValidHostRelativePath(rawPath) ? rawPath : '' }
   } catch (error) {
     const code = hostErrorCode(error)
     if (code === 'NO_LAST_WORKSPACE') return { ok: false, reason: 'none' }
@@ -367,6 +373,25 @@ export function saveHostWorkspaceSession(session: HostWorkspaceSession): void {
   }
 }
 
+// 拖入的目录只有 FSA 句柄，宿主 last 仍指向之前用选择器打开的目录。
+// 与宿主镜像共用一个键，下次选择宿主目录时自然覆盖。
+export function markFsaWorkspace(): void {
+  try {
+    localStorage.setItem(HOST_WORKSPACE_SESSION_KEY, JSON.stringify({ v: 1, kind: 'fsa' }))
+  } catch {
+    // 存储不可用时仍可使用当前目录
+  }
+}
+
+export function prefersFsaWorkspace(): boolean {
+  try {
+    const saved = JSON.parse(localStorage.getItem(HOST_WORKSPACE_SESSION_KEY) ?? 'null')
+    return saved?.v === 1 && saved.kind === 'fsa'
+  } catch {
+    return false
+  }
+}
+
 export function clearHostWorkspaceSession(): void {
   try {
     if (typeof localStorage === 'undefined') return
@@ -399,7 +424,7 @@ export function loadHostWorkspaceSession(): HostWorkspaceSession | null {
 export type HostBackedHandle = { hostToken: string; hostPath: string }
 
 /** 这个句柄是不是宿主工作区适配器（不是 FSA 句柄）。 */
-export function isHostBackedHandle(handle: unknown): boolean {
+export function isHostBackedHandle(handle: unknown): handle is HostBackedHandle {
   if (!handle || typeof handle !== 'object') return false
   const value = handle as { hostToken?: unknown; hostPath?: unknown }
   return typeof value.hostToken === 'string' && value.hostToken.length > 0 && typeof value.hostPath === 'string'
@@ -444,7 +469,10 @@ export class HostWritableFile {
   private byteLength = 0
   private state: 'open' | 'closed' | 'aborted' = 'open'
 
-  constructor(client: HostWorkspaceClient, token: string, path: string) {
+  private readonly expectedMtime?: number
+
+  constructor(client: HostWorkspaceClient, token: string, path: string, expectedMtime?: number) {
+    this.expectedMtime = expectedMtime
     this.client = client
     this.token = token
     this.path = path
@@ -507,6 +535,7 @@ export class HostWritableFile {
       path: this.path,
       encoding,
       data: payload,
+      ...(this.expectedMtime === undefined ? {} : { expectedMtime: this.expectedMtime }),
     })
   }
 
@@ -570,7 +599,10 @@ export class HostFileHandle {
   private displayName: string
   private readonly client: HostWorkspaceClient
 
-  constructor(client: HostWorkspaceClient, token: string, name: string, path: string) {
+  readonly workspaceId: string
+
+  constructor(client: HostWorkspaceClient, token: string, name: string, path: string, workspaceId = token) {
+    this.workspaceId = workspaceId
     this.client = client
     this.hostToken = token
     this.displayName = name
@@ -599,8 +631,12 @@ export class HostFileHandle {
     return new File([bytes], this.displayName, { lastModified: mtime })
   }
 
-  async createWritable(): Promise<HostWritableFile> {
-    return new HostWritableFile(this.client, this.hostToken, this.hostPath)
+  async createWritable(expectedMtime?: number): Promise<HostWritableFile> {
+    return new HostWritableFile(this.client, this.hostToken, this.hostPath, expectedMtime)
+  }
+
+  async recycle(): Promise<void> {
+    await this.client.request('workspace-recycle', { token: this.hostToken, path: this.hostPath })
   }
 
   async queryPermission(): Promise<PermissionState> {
@@ -636,7 +672,10 @@ export class HostDirectoryHandle {
   private displayName: string
   private readonly client: HostWorkspaceClient
 
-  constructor(client: HostWorkspaceClient, token: string, name: string, path: string) {
+  readonly workspaceId: string
+
+  constructor(client: HostWorkspaceClient, token: string, name: string, path: string, workspaceId = token) {
+    this.workspaceId = workspaceId
     this.client = client
     this.hostToken = token
     this.displayName = name
@@ -657,20 +696,27 @@ export class HostDirectoryHandle {
       const stat = await statHostPath(this.client, this.hostToken, child)
       if (stat.kind !== 'directory') throw hostError('NOT_A_DIRECTORY')
     }
-    return new HostDirectoryHandle(this.client, this.hostToken, entry, child) as unknown as FileSystemDirectoryHandle
+    return new HostDirectoryHandle(this.client, this.hostToken, entry, child, this.workspaceId) as unknown as FileSystemDirectoryHandle
   }
 
-  async getFileHandle(name: string, options?: { create?: boolean }): Promise<FileSystemFileHandle> {
+  async getFileHandle(name: string, options?: { create?: boolean; exclusive?: boolean }): Promise<FileSystemFileHandle> {
     const entry = requireEntryName(name)
     const child = joinHostRelativePath(this.hostPath, entry)
     if (child === null) throw new TypeError(INVALID_PATH_MESSAGE)
     if (options?.create) {
-      await this.client.request('workspace-create', { token: this.hostToken, path: child, kind: 'file' })
+      const reply = await this.client.request('workspace-create', {
+        token: this.hostToken,
+        path: child,
+        kind: 'file',
+        ...(options.exclusive ? { exclusive: true } : {}),
+      })
+      // 旧宿主忽略 exclusive 时也不能把既有文件当成新建成功。
+      if (options.exclusive && reply.created !== true) throw hostError('EXISTS')
     } else {
       const stat = await statHostPath(this.client, this.hostToken, child)
       if (stat.kind !== 'file') throw hostError('NOT_A_FILE')
     }
-    return new HostFileHandle(this.client, this.hostToken, entry, child) as unknown as FileSystemFileHandle
+    return new HostFileHandle(this.client, this.hostToken, entry, child, this.workspaceId) as unknown as FileSystemFileHandle
   }
 
   async removeEntry(name: string, options?: { recursive?: boolean }): Promise<void> {
@@ -695,10 +741,10 @@ export class HostDirectoryHandle {
       const child = joinHostRelativePath(this.hostPath, row.name)
       if (child === null) continue
       if (row.kind === 'directory') {
-        const handle = new HostDirectoryHandle(this.client, this.hostToken, row.name, child)
+        const handle = new HostDirectoryHandle(this.client, this.hostToken, row.name, child, this.workspaceId)
         yield [row.name, handle as unknown as FileSystemDirectoryHandle]
       } else if (row.kind === 'file') {
-        const handle = new HostFileHandle(this.client, this.hostToken, row.name, child)
+        const handle = new HostFileHandle(this.client, this.hostToken, row.name, child, this.workspaceId)
         yield [row.name, handle as unknown as FileSystemFileHandle]
       }
     }
@@ -755,7 +801,7 @@ export class HostDirectoryHandle {
 
 /** 用已有客户端构造根目录适配器（测试用；生产走 hostDirectoryHandle）。 */
 export function createHostWorkspaceDirectoryHandle(client: HostWorkspaceClient, info: HostWorkspaceInfo): HostDirectoryHandle {
-  return new HostDirectoryHandle(client, info.token, info.name, '')
+  return new HostDirectoryHandle(client, info.token, info.name, '', info.workspaceId)
 }
 
 /**
@@ -768,4 +814,38 @@ export function hostDirectoryHandle(
 ): FileSystemDirectoryHandle {
   if (!transport) throw new Error(HOST_UNAVAILABLE)
   return createHostWorkspaceDirectoryHandle(hostWorkspaceClient(transport), info) as unknown as FileSystemDirectoryHandle
+}
+
+/** 与访问令牌分开，重新选中同一目录也能找回阅读位置。旧宿主只能在原令牌内恢复。 */
+export function hostWorkspaceIdOf(handle: unknown): string | null {
+  if (!isHostBackedHandle(handle)) return null
+  return (handle as HostBackedHandle & { workspaceId?: string }).workspaceId || handle.hostToken
+}
+
+export async function recycleWorkspaceFile(handle: FileSystemFileHandle): Promise<void> {
+  if (!(handle instanceof HostFileHandle)) throw hostError('RECYCLE_UNAVAILABLE')
+  await handle.recycle()
+}
+
+export async function createWorkspaceWriter(
+  handle: FileSystemFileHandle,
+  expectedMtime?: number,
+): Promise<FileSystemWritableFileStream> {
+  if (!(handle instanceof HostFileHandle)) return handle.createWritable()
+  return (await handle.createWritable(expectedMtime)) as unknown as FileSystemWritableFileStream
+}
+
+/** 桌面宿主采用原子排他新建。FSA 没有排他创建，先拒绝已占用名称，再核实返回文件为空。 */
+export async function createFreshFile(root: FileSystemDirectoryHandle, name: string): Promise<FileSystemFileHandle> {
+  if (root instanceof HostDirectoryHandle) return root.getFileHandle(name, { create: true, exclusive: true })
+  try {
+    await root.getFileHandle(name)
+    throw hostError('EXISTS')
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'TypeMismatchError') throw hostError('EXISTS')
+    if (!(error instanceof DOMException && error.name === 'NotFoundError')) throw error
+  }
+  const file = await root.getFileHandle(name, { create: true })
+  if ((await file.getFile()).size !== 0) throw hostError('EXISTS')
+  return file
 }

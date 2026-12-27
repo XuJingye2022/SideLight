@@ -22,10 +22,10 @@ export function QuickOpen({ files, onSelect, onClose }: Props) {
 
   const matches = useMemo(() => {
     const q = query.trim().toLowerCase()
+    if (!q) return files.slice(0, 50)
     const scored = files.map((file) => {
       const name = file.name.toLowerCase()
       const path = file.path.toLowerCase()
-      if (!q) return { file, score: 0 }
       if (name === q) return { file, score: 3 }
       if (name.startsWith(q)) return { file, score: 2 }
       if (name.includes(q)) return { file, score: 1 }
@@ -67,6 +67,7 @@ export function QuickOpen({ files, onSelect, onClose }: Props) {
           aria-label="快速打开文件名"
           onChange={(event) => setQuery(event.target.value)}
           onKeyDown={(event) => {
+            if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
             if (event.key === 'ArrowDown') {
               event.preventDefault()
               setActive((value) => Math.min(matches.length - 1, value + 1))

@@ -59,3 +59,7 @@ powershell -ExecutionPolicy Bypass -File packaging\relabel-medium.ps1
 - 不写 HKLM，不需要管理员。
 - `.md` 关联只做 opt-in 的「打开方式」候选：默认不勾、`/S` 不写、不碰 `UserChoice`/`FileExts`/`.md` 默认程序；卸载用 `/ifempty` 保留别人的候选。`FileExts` 的 MRU 若用户手动选过一次可能残留，属已知限制。
 - 体积预算：安装包内部预算 45,000,000 B（超了只报警），硬线 50,000,000 B（超了先打印载荷占比，不抬线）；具体字节每版都不同，**以 Release 页的 `SHA256SUMS-<版本>.txt` 为准**。
+
+## 应用图标
+
+矢量源文件为 `packaging/sidelight.svg`，浏览器标签页直接引用。在装有 Edge 的 Windows 上从仓库根目录运行 `node packaging/mkico.mjs`，将生成的 `icon-256.png` 和 `sidelight.ico` 一起提交。Windows 程序、安装包和卸载程序共用这个 ICO。

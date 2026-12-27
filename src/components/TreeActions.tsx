@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react'
 
-import { DELETE_RECOVER_TAIL, DELETE_TRASH_DIR, deleteDialogLead } from '../lib/deleteDialogText.ts'
+import { deleteDialogText } from '../lib/deleteDialogText.ts'
 import { renameFile, validateRename } from '../lib/rename.ts'
 import type { WorkspaceFileNode, WorkspaceNode } from '../lib/workspace.ts'
 import { useDialogFocus } from './useDialogFocus.ts'
@@ -61,7 +61,7 @@ type Props = {
   onCloseMenu: () => void
   onAskDelete: (file: WorkspaceFileNode) => void
   onCancelDelete: () => void
-  onConfirmDelete: (file: WorkspaceFileNode) => void
+  onConfirmDelete: (file: WorkspaceFileNode, choice: 'clean' | 'save' | 'discard') => void
   deleteIsDirty: boolean
   onNewFile: () => void
   onNewFolder: () => void
@@ -293,9 +293,7 @@ export default function TreeActions({
           >
             <h2>删除「{deleteTarget.name}」？</h2>
             <p className="dialog-note">
-              {deleteDialogLead(deleteIsDirty)}
-              <code>{DELETE_TRASH_DIR}</code>
-              {DELETE_RECOVER_TAIL}
+              {deleteDialogText(deleteIsDirty)}
             </p>
             <div className="dialog-actions">
               <button ref={cancelRef} type="button" onClick={onCancelDelete}>
@@ -307,10 +305,15 @@ export default function TreeActions({
                   borderColor: 'color-mix(in srgb, var(--warn) 65%, var(--line-strong))',
                   color: 'color-mix(in srgb, var(--warn) 70%, var(--ink))',
                 }}
-                onClick={() => onConfirmDelete(deleteTarget)}
+                onClick={() => onConfirmDelete(deleteTarget, deleteIsDirty ? 'discard' : 'clean')}
               >
-                移到回收站
+                {deleteIsDirty ? '放弃改动并删除' : '移到回收站'}
               </button>
+              {deleteIsDirty && (
+                <button type="button" className="primary" onClick={() => onConfirmDelete(deleteTarget, 'save')}>
+                  保存后删除
+                </button>
+              )}
             </div>
           </div>
         </div>

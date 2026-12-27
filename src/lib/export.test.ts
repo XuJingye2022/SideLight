@@ -528,3 +528,15 @@ test('导出样式：.sl-hnumber 三处（浅 / 深 / 打印），色值与屏�
     assert.equal(base.get(property), screen.get(property), `${property} 与屏幕不一致`)
   }
 })
+
+test('HTML 保留拖过的图片宽度、表格、公式和 Mermaid 原文，窄屏等比缩小', () => {
+  const img = '<img src="assets/a.png" alt="章节插图" width="240">'
+  const fence = '<pre><code class="language-mermaid">flowchart LR; A--&gt;B</code></pre>'
+  const bodyHtml = img + '<table><tr><td>42</td></tr></table>' + INLINE_MATH_HTML + fence
+  const html = buildHtmlDocument({ title: '样稿.md', bodyHtml })
+  assert.ok(html.includes(img))
+  assert.ok(html.includes('<td>42</td>'))
+  assert.ok(html.includes(fence))
+  assert.match(html, /<math[ >]/)
+  assert.match(html, /img\[width\]\s*\{[^}]*height:\s*auto/)
+})

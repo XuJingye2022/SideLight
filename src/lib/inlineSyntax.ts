@@ -104,8 +104,10 @@ const EqEscaped = Mark.create({
   name: 'eqEscaped',
   inclusive: false,
   addAttributes: () => ({ slot: { default: 0, parseHTML: () => null, renderHTML: () => null } }),
-  // 只可能来自 markdown token：粘贴 HTML 里没有这个标签（已知残余：复制 `\=` 再粘回会丢反斜杠）
-  parseHTML: () => [],
+  parseHTML: () => [{
+    tag: 'span.sl-eq-escaped',
+    getAttrs: (element) => element.textContent === '=' ? { slot: ++escapeSlot } : false,
+  }],
   renderHTML: () => ['span', { class: 'sl-eq-escaped' }, 0],
   markdownTokenName: 'eqEscaped',
   parseMarkdown(token: MarkdownToken, helpers: MarkdownParseHelpers) {
@@ -119,8 +121,7 @@ const EqEscaped = Mark.create({
 function syntaxMark(spec: SyntaxSpec, isEnabled: () => boolean) {
   return Mark.create({
     name: spec.kind,
-    // 只可能来自 markdown token；HTML 里没有这个标签（<mark> 等仍是 inlineMarks 的）
-    parseHTML: () => [],
+    parseHTML: () => [{ tag: `span.${spec.className}`, getAttrs: () => isEnabled() ? {} : false }],
     renderHTML: () => ['span', { class: spec.className }, 0],
     markdownTokenName: spec.kind,
     parseMarkdown(token: MarkdownToken, helpers: MarkdownParseHelpers) {

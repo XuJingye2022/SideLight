@@ -89,6 +89,28 @@ jobs:
             .tmp/nsis
           key: tools-wv2-${{ env.WV2_VERSION }}-nsis-3.11
 
+      - name: Fetch WebView2 SDK (pinned)
+        # Invoke-WebRequest 不建父目录：先建 .tmp，否则首次必红
+        run: |
+          New-Item -ItemType Directory -Force .tmp | Out-Null
+          if (-not (Test-Path .tmp/wv2/lib/net462/Microsoft.Web.WebView2.Core.dll)) {
+            Invoke-WebRequest -Uri "https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2/$env:WV2_VERSION" -OutFile .tmp/wv2.zip -UseBasicParsing
+            $h = (Get-FileHash .tmp/wv2.zip -Algorithm SHA256).Hash
+            if ($h -ne $env:WV2_SHA256) { throw "WebView2 SDK hash mismatch: $h" }
+            Expand-Archive .tmp/wv2.zip .tmp/wv2 -Force
+          }
+
+      - name: Fetch NSIS 3.11 (pinned, vendored asset)
+        run: |
+          if (-not (Test-Path .tmp/nsis/nsis-3.11.zip)) {
+            New-Item -ItemType Directory -Force .tmp/nsis | Out-Null
+            # SourceForge 直链会返回反爬 HTML；改用本仓库 Release 固定资产
+            Invoke-WebRequest -Uri 'https://github.com/XuJingye2022/SideLight/releases/download/v0.26.0/build-tools-nsis-3.11.zip' -OutFile .tmp/nsis/nsis-3.11.zip -UseBasicParsing
+          }
+          $h = (Get-FileHash .tmp/nsis/nsis-3.11.zip -Algorithm SHA256).Hash
+          if ($h -ne $env:NSIS_SHA256) { throw "NSIS hash mismatch: $h" }
+          Expand-Archive .tmp/nsis/nsis-3.11.zip .tmp/nsis -Force
+
       - name: Build C# host
         run: powershell -ExecutionPolicy Bypass -File host/build.ps1
 
@@ -195,8 +217,11 @@ jobs:
       SIGNING: adhoc
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: actions/download-artifact@v4
         with:
+          name: windows-setup
           path: out
 
       - name: Build SHA256SUMS and verify available assets
@@ -205,23 +230,13 @@ jobs:
           set -euo pipefail
           VERSION="${{ needs.preflight.outputs.version }}"
 
-          # download-artifact 会保留 artifact 名字目录；先摊平到 out/ 顶层，再按顶层文件名计算校验和。
-          find out -mindepth 2 -type f \( -name '*.exe' -o -name '*.zip' \) -exec cp -n {} out/ \;
-          rm -rf out/windows-setup out/macos-zip
-
-          SETUP="$(find out -maxdepth 1 -type f -name 'Sidelight-*-win-x64-setup.exe' | head -1)"
-          MACZIP="$(find out -maxdepth 1 -type f -name 'Sidelight-*-macos-universal.zip' | head -1 || true)"
-          [ -n "$SETUP" ] && [ -f "$SETUP" ] || { echo "::error::缺少 Windows setup"; exit 1; }
-          ASSETS=("$SETUP")
-          if [ -n "$MACZIP" ] && [ -f "$MACZIP" ]; then ASSETS+=("$MACZIP"); fi
-          EXPECT="${#ASSETS[@]}"
-
-          COUNT="$(find out -maxdepth 1 -type f \( -name '*.exe' -o -name '*.zip' \) | wc -l | tr -d ' ')"
-          [ "$COUNT" = "$EXPECT" ] || { echo "::error::发布资产应为 $EXPECT 个，实际 $COUNT"; exit 1; }
+          SETUP="Sidelight-${VERSION}-win-x64-setup.exe"
+          test -s "out/$SETUP"
+          EXPECT=1
 
           (
             cd out
-            sha256sum "${ASSETS[@]##*/}" > "SHA256SUMS-${VERSION}.txt"
+            sha256sum "$SETUP" > "SHA256SUMS-${VERSION}.txt"
             cat "SHA256SUMS-${VERSION}.txt"
           )
 

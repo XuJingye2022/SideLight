@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useSyncExternalStore, type MouseEvent as ReactMouseEvent } from 'react'
+import { useEffect, useRef, useMemo, useSyncExternalStore, type MouseEvent as ReactMouseEvent } from 'react'
 
 import katex from '../lib/katexLazy.ts'
 import { ensureKatex, isKatexReady, subscribe } from '../lib/katexLazy.ts'
@@ -8,6 +8,7 @@ import { DEFAULT_HEADING_TEMPLATES, numberHeadings } from '../lib/headingNumbers
 import { isTocMarkerText } from '../lib/toc.ts'
 
 type Props = {
+  onRendered?: (article: HTMLElement | null) => void
   bodyHtml: string
   frontmatter: string
   footnotes: string
@@ -108,6 +109,7 @@ function renderMath(
  * KaTeX 惰性加载完成前显示占位，加载后由 useSyncExternalStore 自动重画。
  */
 export function PreviewPane({
+  onRendered,
   bodyHtml,
   frontmatter,
   footnotes,
@@ -141,6 +143,13 @@ export function PreviewPane({
     return `${renderFrontmatter(frontmatter)}${renderMath(bodyHtml, tocActive, headingNumbering, headingTemplates)}${renderFootnotes(footnotes)}`
   }, [bodyHtml, frontmatter, footnotes, hasMath, ready, assetVersion, tocActive, headingNumbering, headingTemplates])
 
+  const markup = useMemo(() => ({ __html: html }), [html])
+  const article = useRef<HTMLElement>(null)
+  useEffect(() => {
+    onRendered?.(article.current)
+    return () => onRendered?.(null)
+  }, [html, onRendered])
+
   // 目录条目是 dangerouslySetInnerHTML 里的按钮：在根节点上用事件委托统一处理点击
   const onClick = (event: ReactMouseEvent<HTMLElement>) => {
     const target = event.target as HTMLElement | null
@@ -166,10 +175,11 @@ export function PreviewPane({
     <div className="doc-layout preview-layout">
       <div className="doc-column preview-column">
         <article
+          ref={article}
           className="ProseMirror doc-body preview-pane"
           contentEditable={false}
           // 内容来自当前文档的编辑器序列化，与导出的 HTML 同源
-          dangerouslySetInnerHTML={{ __html: html }}
+          dangerouslySetInnerHTML={markup}
           onClick={onClick}
         />
       </div>

@@ -12,7 +12,7 @@ const HOSTDIR = join(ROOT, 'host')
 const DOCS = join(ROOT, 'docs')
 const DOC = join(DOCS, 'note.md')
 const EXE = join(HOSTDIR, 'Sidelight.exe')
-const DRAFT = join(DOCS, '.sidelight', 'drafts', 'note.md')
+const DRAFT = join(DOCS, '.sidelight', 'drafts', 'note~c108294c2c35b3f8.md')
 
 let failed = 0
 function check(name, ok, detail) {
@@ -131,7 +131,7 @@ async function main() {
   const save = await post(page, { v: 1, type: 'draft-save', id: 'd1', text: '# note\n\ndraft line\n' })
   const draftExists = existsSync(DRAFT)
   const draftText = draftExists ? readFileSync(DRAFT, 'utf8') : ''
-  check('draft-save：键 .sidelight/drafts/note.md、内容 LF', save && save.ok === true && draftExists && draftText === '# note\n\ndraft line\n', `ok=${save && save.ok} exists=${draftExists} bytes=${save && save.bytes}`)
+  check('draft-save：键 .sidelight/drafts/note~c108294c2c35b3f8.md、内容 LF', save && save.ok === true && draftExists && draftText === '# note\n\ndraft line\n', `ok=${save && save.ok} exists=${draftExists} bytes=${save && save.bytes}`)
   const draftMtime = draftExists ? statSync(DRAFT).mtimeMs : 0
   const docMtime = statSync(DOC).mtimeMs
   check('草稿 mtime 新于原文件', draftMtime > docMtime, `draft=${Math.round(draftMtime)} doc=${Math.round(docMtime)}`)

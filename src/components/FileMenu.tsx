@@ -269,6 +269,7 @@ export function FileMenu({
             视图
           </div>
           {VIEWS.map((item) => {
+            const keys = item.id === 'source' ? keybindings.toggleSource : item.id === 'preview' ? keybindings.togglePreview : item.keys
             const locked = !editView && item.id !== 'source' && item.id !== 'preview'
             return (
               <button
@@ -276,6 +277,7 @@ export function FileMenu({
                 type="button"
                 role="menuitemradio"
                 aria-checked={view[item.id]}
+                aria-keyshortcuts={keys ? ariaKeys(keys) : undefined}
                 disabled={locked}
                 onClick={() => {
                   onToggleView(item.id)
@@ -283,7 +285,7 @@ export function FileMenu({
                 }}
               >
                 <span>{item.label}</span>
-                <kbd>{item.keys}</kbd>
+                <kbd>{keys}</kbd>
               </button>
             )
           })}

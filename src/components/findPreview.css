@@ -1,0 +1,20 @@
+::highlight(sl-preview-match) {
+  background: #ffd567;
+  color: #212121;
+}
+
+.source-layout { position: relative; }
+.source-match-layer {
+  position: absolute;
+  overflow: hidden;
+  color: transparent;
+  pointer-events: none;
+  user-select: none;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+}
+.source-match-layer mark {
+  color: transparent;
+  background: rgba(240, 170, 0, .44);
+}
+.source-editor:focus + .source-match-layer { visibility: hidden; }

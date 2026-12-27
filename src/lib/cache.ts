@@ -18,7 +18,7 @@ const EXTENSIONS: Record<CacheKind, string> = {
 // 键里只留这些字符，其余一律换成 -
 const UNSAFE_KEY = /[^a-zA-Z0-9\u4e00-\u9fa5_-]/g
 
-// 键太长会让路径难读，超过这个长度就在 40 位后加 4 位哈希
+// 旧版键的长度上限。
 const MAX_KEY_LENGTH = 40
 
 const DEFAULT_KEY = 'untitled'
@@ -48,7 +48,7 @@ function cleanKey(fileName: string): string {
  * 清洗后 ≤40 字符的键与旧算法逐字节相同（既有草稿/批注不搬家）；
  * 超过 40 字符才取前 36 位 + `-<4 位哈希>`，与宿主 `CacheKey` 逐字节一致。
  */
-export function cacheKey(fileName: string): string {
+function previousKey(fileName: string): string {
   const cleaned = cleanKey(fileName)
   if (!cleaned) return DEFAULT_KEY
   if (cleaned.length <= MAX_KEY_LENGTH) return cleaned
@@ -65,11 +65,55 @@ export function legacyCacheKey(fileName: string): string {
   return cleaned || DEFAULT_KEY
 }
 
-/** 新键是否需要回看旧键：只有被截断过的长名才有旧键差异 */
-export function legacyKeyFor(fileName: string): string | null {
-  const current = cacheKey(fileName)
-  const legacy = legacyCacheKey(fileName)
-  return current === legacy ? null : legacy
+/** 以完整文件名的 UTF-8 字节算 FNV-1a 64。~ 在旧键中不可能出现。 */
+export function cacheKey(fileName: string): string {
+  let hash = 14695981039346656037n
+  for (const byte of new TextEncoder().encode(fileName)) {
+    hash = BigInt.asUintN(64, (hash ^ BigInt(byte)) * 1099511628211n)
+  }
+  const label = cleanKey(fileName).slice(0, 20) || DEFAULT_KEY
+  return `${label}~${hash.toString(16).padStart(16, '0')}`
+}
+
+async function readCacheFile(
+  parent: FileSystemDirectoryHandle,
+  kind: CacheKind,
+  key: string,
+  fileName?: string | null,
+): Promise<File | null> {
+  const dir = await findCacheDir(parent, kind)
+  if (!dir) return null
+  const read = async (candidate: string) => (await dir.getFileHandle(cacheFileName(kind, candidate))).getFile()
+  try {
+    return await read(key)
+  } catch (error) {
+    if (!(error instanceof DOMException && error.name === 'NotFoundError')) return null
+  }
+  if (!fileName || cacheKey(fileName) !== key) return null
+  // 旧缓存只读、不搬不删。目录不可枚举、原件缺失、同名异扩展或清洗后有歧义时放弃。
+  for (const old of new Set([previousKey(fileName), legacyCacheKey(fileName)])) {
+    try {
+      const candidate = await read(old)
+      try {
+        await dir.getFileHandle(`${cacheFileName(kind, key)}.dismissed`)
+        return null
+      } catch (error) {
+        if (!(error instanceof DOMException && error.name === 'NotFoundError')) return null
+      }
+      let found = false
+      for await (const [name, handle] of parent.entries()) {
+        if (handle.kind !== 'file') continue
+        if (name === fileName) found = true
+        else if ([previousKey(name), legacyCacheKey(name)].some((k) => k.toLowerCase() === old.toLowerCase())) {
+          return null
+        }
+      }
+      if (found) return candidate
+    } catch (error) {
+      if (!(error instanceof DOMException && error.name === 'NotFoundError')) return null
+    }
+  }
+  return null
 }
 
 // 缓存文件名：草稿 .md，批注 .json
@@ -142,56 +186,25 @@ export async function writeCache(
   }
 }
 
-/**
- * 读缓存。先读新键；长名传了 legacyKey 时再读旧截断键，命中后搬到新键并删旧键。
- * 文件不存在返回 null；其它错误（无权限、内容读不出来）也返回 null，不抛。
- */
+/** 唯有传入原始文件名、且归属无歧义时，才回读旧格式。 */
 export async function readCache(
   parent: FileSystemDirectoryHandle,
   kind: CacheKind,
   key: string,
-  legacyKey?: string | null,
+  fileName?: string | null,
 ): Promise<string | null> {
-  const dir = await findCacheDir(parent, kind)
-  if (!dir) return null
-
-  const read = async (name: string): Promise<string | null> => {
-    try {
-      const file = await dir.getFileHandle(name)
-      const blob = await file.getFile()
-      return await blob.text()
-    } catch {
-      return null
-    }
-  }
-
-  const direct = await read(cacheFileName(kind, key))
-  if (direct !== null) return direct
-
-  if (!legacyKey || legacyKey === key) return null
-  const old = await read(cacheFileName(kind, legacyKey))
-  if (old === null) return null
-  // 旧键命中：搬到新键，再删旧键；搬失败也先把内容交给调用方
-  await writeCache(parent, kind, key, old)
-  await removeCache(parent, kind, legacyKey)
-  return old
+  return (await readCacheText(parent, kind, key, fileName))?.text ?? null
 }
 
-/**
- * 带 mtime 的草稿读取：只有比磁盘文件新时才提示恢复。
- * 既有 readCache 语义不变。
- */
 export async function readCacheText(
   parent: FileSystemDirectoryHandle,
   kind: CacheKind,
   key: string,
+  fileName?: string | null,
 ): Promise<{ text: string; mtime: number } | null> {
-  const dir = await findCacheDir(parent, kind)
-  if (!dir) return null
   try {
-    const handle = await dir.getFileHandle(cacheFileName(kind, key))
-    const file = await handle.getFile()
-    return { text: await file.text(), mtime: file.lastModified }
+    const file = await readCacheFile(parent, kind, key, fileName)
+    return file ? { text: await file.text(), mtime: file.lastModified } : null
   } catch {
     return null
   }
@@ -202,6 +215,7 @@ export async function removeCache(
   parent: FileSystemDirectoryHandle,
   kind: CacheKind,
   key: string,
+  fileName?: string,
 ): Promise<void> {
   const dir = await findCacheDir(parent, kind)
   if (!dir) return
@@ -210,5 +224,9 @@ export async function removeCache(
     await dir.removeEntry(cacheFileName(kind, key))
   } catch {
     // NotFoundError 说明缓存本来就不在；别的错误也不往上抛
+  }
+  // 显式丢弃或清空批注后忽略旧缓存，保留原件以便手动找回。
+  if (fileName && (await readCacheFile(parent, kind, key, fileName))) {
+    await dir.getFileHandle(`${cacheFileName(kind, key)}.dismissed`, { create: true }).catch(() => undefined)
   }
 }

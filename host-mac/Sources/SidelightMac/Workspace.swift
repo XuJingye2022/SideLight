@@ -288,12 +288,13 @@ enum MacWorkspace {
             guard fm.fileExists(atPath: root, isDirectory: &isDir), isDir.boolValue else {
                 return reply(type: type, id: id, error: "WORKSPACE_GONE")
             }
-            return reply(type: type, id: id, error: nil, extra: ["token": token, "name": displayName(root)])
+            return reply(type: type, id: id, error: nil, extra: ["token": token, "name": displayName(root), "workspaceId": HostStore.stableId(root)])
         case "workspace-touch": return touch(type: type, id: id, root: root, token: token, body: body)
         case "workspace-list": return list(type: type, id: id, root: root, body: body)
         case "workspace-read": return read(type: type, id: id, root: root, body: body)
         case "workspace-write": return write(type: type, id: id, root: root, body: body)
         case "workspace-create": return create(type: type, id: id, root: root, body: body)
+        case "workspace-recycle": return recycle(type: type, id: id, root: root, body: body)
         case "workspace-delete": return remove(type: type, id: id, root: root, body: body)
         case "workspace-rename": return rename(type: type, id: id, root: root, body: body)
         case "workspace-stat": return statEntry(type: type, id: id, root: root, body: body)
@@ -316,6 +317,7 @@ enum MacWorkspace {
         return reply(type: type, id: id, error: nil, extra: [
             "token": record.token,
             "name": displayName(record.root),
+            "workspaceId": HostStore.stableId(record.root),
             "path": record.path,
         ])
     }
@@ -347,7 +349,7 @@ enum MacWorkspace {
             return reply(type: type, id: id, error: "NOT_FOUND")
         }
         let token = MacWorkspaceStore.shared.register(root: root)
-        return reply(type: type, id: id, error: nil, extra: ["token": token, "name": displayName(root)])
+        return reply(type: type, id: id, error: nil, extra: ["token": token, "name": displayName(root), "workspaceId": HostStore.stableId(root)])
     }
 
     private static func isSymlink(_ path: String) -> Bool {
@@ -397,7 +399,11 @@ enum MacWorkspace {
             let attrs = try fm.attributesOfItem(atPath: full)
             let size = (attrs[.size] as? NSNumber)?.intValue ?? 0
             if size > MacWorkspaceLimit.maxFileBytes { return reply(type: type, id: id, error: "TOO_LARGE") }
+            let before = mtimeMs(full)
             let data = try Data(contentsOf: URL(fileURLWithPath: full))
+            guard data.count == size, mtimeMs(full) == before else {
+                return reply(type: type, id: id, error: "PATH_CHANGED")
+            }
             if data.count > MacWorkspaceLimit.maxFileBytes { return reply(type: type, id: id, error: "TOO_LARGE") }
             let payload: String
             if encoding == "text" {
@@ -408,7 +414,7 @@ enum MacWorkspace {
                 payload = data.base64EncodedString()
             }
             return reply(type: type, id: id, error: nil, extra: [
-                "encoding": encoding, "data": payload, "size": data.count, "mtime": mtimeMs(full),
+                "encoding": encoding, "data": payload, "size": data.count, "mtime": before,
             ])
         } catch {
             return reply(type: type, id: id, error: mapError(error))
@@ -448,6 +454,14 @@ enum MacWorkspace {
             return reply(type: type, id: id, error: "NOT_ALLOWED")
         }
         do {
+            if let raw = body["expectedMtime"] {
+                guard let expected = raw as? NSNumber else {
+                    return reply(type: type, id: id, error: "BAD_REQUEST")
+                }
+                guard fm.fileExists(atPath: full), mtimeMs(full) == expected.int64Value else {
+                    return reply(type: type, id: id, error: "PATH_CHANGED")
+                }
+            }
             // Data.write(.atomic) 写同目录临时文件后原子替换。
             try bytes.write(to: URL(fileURLWithPath: full), options: .atomic)
             return reply(type: type, id: id, error: nil, extra: ["size": bytes.count, "mtime": mtimeMs(full)])
@@ -480,14 +494,46 @@ enum MacWorkspace {
             }
             return reply(type: type, id: id, error: nil, extra: ["kind": "directory"])
         }
+        let exclusive = body["exclusive"] as? Bool == true
+        if exists && exclusive { return reply(type: type, id: id, error: "EXISTS") }
         if exists && isDir.boolValue { return reply(type: type, id: id, error: "NOT_A_FILE") }
         if !exists {
             if !parentOk { return reply(type: type, id: id, error: "NOT_FOUND") }
-            if !fm.createFile(atPath: full, contents: Data(), attributes: nil) && !fm.fileExists(atPath: full) {
-                return reply(type: type, id: id, error: "IO")
+            let fd = Darwin.open(full, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o666))
+            if fd >= 0 {
+                Darwin.close(fd)
+            } else {
+                let code = errno
+                if code != EEXIST || exclusive {
+                    return reply(type: type, id: id, error: mapError(NSError(domain: NSPOSIXErrorDomain, code: Int(code))))
+                }
+                guard fm.fileExists(atPath: full, isDirectory: &isDir), !isDir.boolValue, !isSymlink(full) else {
+                    return reply(type: type, id: id, error: "NOT_A_FILE")
+                }
             }
         }
-        return reply(type: type, id: id, error: nil, extra: ["kind": "file"])
+        var extra: [String: Any] = ["kind": "file"]
+        if exclusive { extra["created"] = true }
+        return reply(type: type, id: id, error: nil, extra: extra)
+    }
+
+    private static func recycle(type: String, id: String, root: String, body: [String: Any]) -> [String: Any] {
+        guard let rel = body["path"] as? String else { return reply(type: type, id: id, error: "BAD_REQUEST") }
+        let resolved = resolve(root: root, rel: rel, allowRoot: false)
+        guard let full = resolved.path else { return reply(type: type, id: id, error: resolved.error ?? "INVALID_PATH") }
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: full, isDirectory: &isDir) else { return reply(type: type, id: id, error: "NOT_FOUND") }
+        guard !isDir.boolValue else { return reply(type: type, id: id, error: "NOT_A_FILE") }
+        let url = URL(fileURLWithPath: full)
+        guard ["md", "markdown"].contains(url.pathExtension.lowercased()) else {
+            return reply(type: type, id: id, error: "NOT_ALLOWED")
+        }
+        do {
+            try fm.trashItem(at: url, resultingItemURL: nil)
+            return reply(type: type, id: id, error: nil)
+        } catch {
+            return reply(type: type, id: id, error: "RECYCLE_UNAVAILABLE")
+        }
     }
 
     private static func remove(type: String, id: String, root: String, body: [String: Any]) -> [String: Any] {

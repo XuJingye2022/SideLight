@@ -1,3 +1,4 @@
+import { updateProviderSettings, validModelAddress } from '../lib/settings.ts'
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
 
 import {
@@ -61,7 +62,8 @@ export function SettingsDialog({ open, settings, onSave, onClose, onShowShortcut
 
   if (!open) return null
 
-  const update = (patch: Partial<Settings>) => setDraft((current) => ({ ...current, ...patch }))
+  const invalidEndpoint = !!draft.apiKey.trim() && !validModelAddress(draft.baseUrl)
+  const update = (patch: Partial<Settings>) => setDraft((current) => updateProviderSettings(current, patch))
 
   const setBinding = (id: KeyBindingId, keys: string) => {
     setDraft((current) => ({ ...current, keybindings: { ...current.keybindings, [id]: keys } }))
@@ -138,7 +140,7 @@ export function SettingsDialog({ open, settings, onSave, onClose, onShowShortcut
         onMouseDown={(event) => event.stopPropagation()}
       >
         <h2 id="settings-title">设置</h2>
-        <p className="dialog-note">密钥只存在这台机器的本地存储里，不会上传。</p>
+        <p className="dialog-note">密钥以明文保存在本机，发请求时交给对应服务。切换模型站点或搜索服务须重填相应密钥。</p>
 
         <div className="field theme-field" role="radiogroup" aria-label="主题">
           <span>主题</span>
@@ -347,7 +349,7 @@ export function SettingsDialog({ open, settings, onSave, onClose, onShowShortcut
               placeholder="sk-..."
               spellCheck={false}
             />
-            {draft.apiKey.trim().length === 0 && <span className="field-hint">未配置：分析会用本地模拟批注</span>}
+            {draft.apiKey.trim().length === 0 && <span className="field-hint">填写后可分析、对话和追问。仅配置搜索也能查选中文字。</span>}
           </label>
 
           <label className="field">
@@ -362,6 +364,7 @@ export function SettingsDialog({ open, settings, onSave, onClose, onShowShortcut
 
           <label className="field">
             <span>联网核对（可选）</span>
+            <span className="field-hint">分析会把选区及相关上下文发给模型，长文包含首尾摘录。开启搜索后，明确事实的关键词会自动发给搜索服务，模型会复核搜索摘要。手动搜索发送所选文字。请求可能计费。</span>
             <select
               value={draft.searchProvider}
               onChange={(event) => update({ searchProvider: event.target.value as Settings['searchProvider'] })}
@@ -412,6 +415,7 @@ export function SettingsDialog({ open, settings, onSave, onClose, onShowShortcut
           </div>
         </details>
 
+        {invalidEndpoint && <p className="rail-notice is-error" role="alert">请在「接口与模型」里填写有效的 HTTP 或 HTTPS 接口地址，不含账号、查询参数和锚点。</p>}
         <div className="dialog-actions">
           <button type="button" onClick={onShowShortcuts}>
             快捷键
@@ -419,7 +423,7 @@ export function SettingsDialog({ open, settings, onSave, onClose, onShowShortcut
           <button type="button" onClick={onClose}>
             取消
           </button>
-          <button type="button" className="primary" onClick={() => onSave(draft)}>
+          <button type="button" className="primary" disabled={invalidEndpoint} onClick={() => onSave(draft)}>
             保存
           </button>
         </div>

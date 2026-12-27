@@ -1,8 +1,10 @@
 import { useRef } from 'react'
+import { KEYBINDING_COMMANDS, type Keybindings } from '../lib/keybindings.ts'
 
 import { useDialogFocus } from './useDialogFocus.ts'
 
 type Props = {
+  keybindings: Keybindings
   open: boolean
   onClose: () => void
 }
@@ -59,11 +61,12 @@ const GROUPS: Array<{ title: string; items: Array<[string, string]> }> = [
  * 快捷键一览：顶栏「?」、设置里的入口、以及非输入区的 `?` 都开这里。
  * 清单只写真实可用的键位；浏览器原生键必须在标签里标注来源。
  */
-export function ShortcutsDialog({ open, onClose }: Props) {
+export function ShortcutsDialog({ open, onClose, keybindings }: Props) {
   const dialogRef = useRef<HTMLDivElement | null>(null)
   useDialogFocus(open, dialogRef)
 
   if (!open) return null
+  const currentKeys = new Map(KEYBINDING_COMMANDS.map(({ id, keys }) => [keys, keybindings[id]]))
 
   return (
     <div className="overlay" role="presentation" onMouseDown={onClose}>
@@ -86,7 +89,7 @@ export function ShortcutsDialog({ open, onClose }: Props) {
               {group.items.map(([keys, label]) => (
                 <div key={`${group.title}-${keys}`} className="shortcuts-row">
                   <dt>
-                    <kbd>{keys}</kbd>
+                    <kbd>{currentKeys.get(keys) ?? keys}</kbd>
                   </dt>
                   <dd>{label}</dd>
                 </div>
@@ -96,7 +99,7 @@ export function ShortcutsDialog({ open, onClose }: Props) {
         ))}
 
         <p className="dialog-note shortcuts-note">
-          本表是默认键位；设置里改过的 8 条（保存 / 查找 / 全局搜索 / 快速打开 / 源码 / 预览 / 新建 / 导出）以设置为准。
+          本表显示当前键位，可在设置中修改。
           Ctrl+N / Ctrl+O / Ctrl+Shift+S 被浏览器保留（新窗口 / 打开 / 另存网页），没有绑定；欧洲键盘布局上 Ctrl+Alt+*
           可能与 AltGr 冲突。
         </p>

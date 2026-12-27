@@ -96,6 +96,7 @@ export type ParsedAnnotation = {
   kind: ParsedKind
   quote: string
   note: string
+  factTerms?: string[]
   replacement?: string
   /** 只有模型给了合法档位才有这个字段；缺省表示「没判断」，落库时归一成 none */
   priority?: AnnotationPriority
@@ -126,6 +127,7 @@ export type Annotation = {
   to: number
   quote: string
   note: string
+  factTerms?: string[]
   replacement?: string
   /** 五档紧急度；旧档没有这个字段，读进来归一成 none */
   priority: AnnotationPriority
@@ -135,6 +137,8 @@ export type Annotation = {
   thread?: ChatTurn[]
   /** 联网核对拿回来的出处 */
   sources?: SearchSource[]
+  verification?: string
+  selectionQuery?: string
 }
 
 export type ChatTurn = {
@@ -220,7 +224,10 @@ function readLine(line: string): ParsedAnnotation | null {
   if (typeof quote !== 'string' || quote.trim() === '') return null
 
   const parsedPriority = readPriority(record.priority)
-  const withPriority = parsedPriority ? { priority: parsedPriority } : {}
+  const withPriority: Pick<ParsedAnnotation, 'priority' | 'factTerms'> = parsedPriority ? { priority: parsedPriority } : {}
+  if (Array.isArray(record.factTerms) && record.factTerms.every(term => typeof term === 'string')) {
+    withPriority.factTerms = record.factTerms
+  }
 
   if (kind === 'evaluation') return { kind, quote, note, ...withPriority }
 
@@ -359,7 +366,35 @@ export function locateMarkdownLine(index: TextIndex, line: string): { from: numb
   return findRange(index, text.slice(0, 24))
 }
 
-/** 这段引文在全文出现几次，用来判断能不能安全地回退全篇定位 */
+/** 文档位置 → 文本下标（buildTextIndex 的 text 与文档位置不是同一坐标系） */
+export function offsetForPosition(index: { positions: number[] }, position: number): number {
+  let low = 0
+  let high = index.positions.length - 1
+  let best = 0
+  while (low <= high) {
+    const mid = (low + high) >> 1
+    if (index.positions[mid] <= position) {
+      best = mid
+      low = mid + 1
+    } else {
+      high = mid - 1
+    }
+  }
+  return best
+}
+
+
+/** 保留原位置；失配后只有全篇唯一引文能重新绑定。 */
+export function safeQuoteRange(index: TextIndex, item: Pick<Annotation, 'from' | 'to' | 'quote'>) {
+  if (!item.quote) return null
+  const start = offsetForPosition(index, item.from)
+  if (start >= 0 && index.positions[start] === item.from) {
+    const exact = findRange(index, item.quote, start, start + item.quote.length - 1)
+    if (exact?.from === item.from && exact.to === item.to) return exact
+  }
+  return countOccurrences(index, item.quote) === 1 ? findRange(index, item.quote) : null
+}
+
 function countOccurrences(index: TextIndex, quote: string): number {
   if (quote.length === 0) return 0
   let count = 0
@@ -421,6 +456,7 @@ export function resolveAnnotations(
       // 模型没给档位就是 none：卡头下拉永远有一个合法选中项
       priority: normalizePriority(item.priority),
     }
+    if (item.factTerms) annotation.factTerms = item.factTerms
     if (item.replacement !== undefined) annotation.replacement = item.replacement
     annotations.push(annotation)
   }
@@ -537,6 +573,7 @@ export function replaceInWindow(
       id: old.id,
       thread: old.thread,
       sources: old.sources,
+      verification: old.verification,
       status: old.status,
       // 四态也跟旧条目走：用户手改的 in-progress / resolved 不被重跑冲成 open
       reviewStatus: reviewStatusOf(old),

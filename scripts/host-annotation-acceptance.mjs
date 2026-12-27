@@ -6,6 +6,7 @@ import { spawn } from 'node:child_process'
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { chromium } from 'playwright-core'
+import { cacheKey } from '../src/lib/cache.ts'
 
 const CDP = 9340
 const BASE = 'http://127.0.0.1:47821'
@@ -15,7 +16,7 @@ const SAMPLES = join(ROOT, 'samples')
 const EXE = join(HOSTDIR, 'Sidelight.exe')
 const DOC = join(SAMPLES, 'notes.md')
 const ANNOT_DIR = join(SAMPLES, '.sidelight', 'annotations')
-const ANNOT_FILE = join(ANNOT_DIR, 'notes.json')
+const ANNOT_FILE = join(ANNOT_DIR, `${cacheKey('notes.md')}.json`)
 
 const results = []
 const unverified = []

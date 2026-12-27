@@ -1,5 +1,4 @@
 import type { ContextPayload } from './context.ts'
-import type { ParsedAnnotation } from './annotations.ts'
 import { ANALYSIS_SYSTEM_PROMPT, DEFAULT_USER_PROMPT, buildUserMessage } from './prompt.ts'
 import type { Settings } from './settings.ts'
 
@@ -106,7 +105,7 @@ export function errorCopy(error: unknown): ErrorCopy {
 
 async function requestChat(url: string, init: RequestInit): Promise<Response> {
   try {
-    return await fetch(url, init)
+    return await fetch(url, { ...init, redirect: 'error' })
   } catch (error) {
     if (error instanceof DOMException && error.name === 'AbortError') throw error
     throw new ModelRequestError('network', '连不上接口地址', undefined, messageOf(error))
@@ -114,13 +113,9 @@ async function requestChat(url: string, init: RequestInit): Promise<Response> {
 }
 
 
-/**
- * 一次批注请求。没有填 API Key 时走模拟流，返回形状与真模型一致（JSON Lines）。
- */
 export async function streamAnnotations(options: StreamOptions): Promise<void> {
   if (!options.settings.apiKey.trim()) {
-    await mockStream(options)
-    return
+    throw new ModelRequestError('auth', '请先配置模型密钥。')
   }
   await remoteStream(options)
 }
@@ -205,8 +200,7 @@ export type ChatOptions = {
 /** 普通多轮对话，用于「和这条批注讨论」 */
 export async function streamChat({ settings, messages, onDelta, signal }: ChatOptions): Promise<void> {
   if (!settings.apiKey.trim()) {
-    await mockChat(messages, onDelta, signal)
-    return
+    throw new ModelRequestError('auth', '请先配置模型密钥。')
   }
 
   const url = `${settings.baseUrl.replace(/\/+$/, '')}/chat/completions`
@@ -226,110 +220,4 @@ export async function streamChat({ settings, messages, onDelta, signal }: ChatOp
   })
 
   await readSse(response, onDelta)
-}
-
-async function mockChat(messages: ChatMessage[], onDelta: (delta: string) => void, signal?: AbortSignal): Promise<void> {
-  const lastUser = [...messages].reverse().find((message) => message.role === 'user')?.content ?? ''
-  const clipped = lastUser.replace(/\s+/g, ' ').trim().slice(0, 24)
-  const reply = `（模拟回复）你问的是「${clipped}」。现在还没有填 API Key，等接上模型后这里会是真实回答。`
-  for (let index = 0; index < reply.length; index += 3) {
-    if (signal?.aborted) throw new DOMException('已取消', 'AbortError')
-    await new Promise((resolve) => setTimeout(resolve, 20))
-    onDelta(reply.slice(index, index + 3))
-  }
-}
-
-/* ---------- 模拟流：没有 key 时也能看到批注长什么样 ---------- */
-
-function clip(text: string, max = 24): string {
-  return text.length > max ? text.slice(0, max) : text
-}
-
-type Rewrite = { replacement: string; note: string }
-
-function rewrite(sentence: string): Rewrite | null {
-  const filler = sentence.match(/往往|其实|基本上|实际上|非常/)
-  if (filler) return { replacement: sentence.replace(filler[0], ''), note: '删掉不承担意思的词，句子更硬。' }
-
-  const number = sentence.match(/\d+\s*(成|%)/)
-  if (number) return { replacement: sentence.replace(number[0], `约${number[0]}`), note: '比例缺出处，先加「约」，再补来源。' }
-
-  const comma = sentence.indexOf('，')
-  if (comma > 0 && comma < sentence.length - 1) {
-    const head = sentence.slice(0, comma)
-    const tail = sentence.slice(comma + 1).replace(/[。！？!?]$/, '')
-    return { replacement: `${tail}，${head}${sentence.slice(-1)}`, note: '语序换一下，把结论放到后面。' }
-  }
-
-  if (sentence.endsWith('了。')) {
-    return { replacement: `${sentence.slice(0, -2)}。`, note: '「了」可以去掉，语气更快。' }
-  }
-
-  return null
-}
-
-export function mockItems(context: ContextPayload): ParsedAnnotation[] {
-  const sentences = context.selection
-    .split(/(?<=[。！？!?；;])/)
-    .map((line) => line.trim())
-    .filter((line) => line.length >= 6)
-
-  const pool = sentences.length > 0 ? sentences : [context.selection.trim()].filter((line) => line.length > 0)
-  if (pool.length === 0) return []
-  // 单句/短段落只给一条，避免同一 quote 重复出现
-  if (pool.length === 1) {
-    return [
-      // 单句也要给一条意图说明：goalSeen 只认 meta，缺了它收尾会误报
-      // 「模型没按约定格式回」，其实是模拟流自己少了一条（第 44 轮）。
-      { kind: 'meta', quote: '', note: '我判断这段的意图是：给一个观点补理由。' },
-      {
-        kind: 'evaluation',
-        quote: clip(pool[0], 22),
-        note: '这句是整段的重心，位置偏后；读者读到才知道你要说什么。',
-      },
-      { kind: 'overall', quote: '', note: '全文最值得改的一处：先给结论，再补一个能验证的依据。' },
-    ]
-  }
-
-  const items: ParsedAnnotation[] = [
-    { kind: 'meta', quote: '', note: '我判断这段的意图是：给一个观点补理由。' },
-    { kind: 'overall', quote: '', note: '全文最值得改的一处：论点和依据之间还缺一步推理，读者要自己补。' },
-  ]
-  const first = pool[0]
-  const second = pool[1] ?? pool[0]
-
-  items.push({
-    kind: 'evaluation',
-    quote: clip(first, 22),
-    note: '这句是整段的重心，位置偏后；读者读到才知道你要说什么。',
-  })
-
-  const changed = rewrite(second)
-  if (changed) {
-    // quote 与 replacement 必须是同一段原文，否则采纳会只替换前半句、留下后半句
-    items.push({
-      kind: 'revision',
-      quote: second,
-      note: changed.note,
-      replacement: changed.replacement,
-    })
-  }
-
-  items.push({
-    kind: 'evaluation',
-    quote: clip(pool[2] ?? first, 12),
-    note: '这个说法能立住，但缺一个具体例子，读者会自己补。',
-  })
-
-  return items
-}
-
-async function mockStream({ context, onDelta, signal }: StreamOptions): Promise<void> {
-  const payload = `${mockItems(context).map((item) => JSON.stringify(item)).join('\n')}\n`
-  const step = 12
-  for (let index = 0; index < payload.length; index += step) {
-    if (signal?.aborted) throw new DOMException('已取消', 'AbortError')
-    await new Promise((resolve) => setTimeout(resolve, 26))
-    onDelta(payload.slice(index, index + step))
-  }
 }

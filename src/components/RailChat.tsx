@@ -1,3 +1,4 @@
+import { articleExcerpt } from '../lib/factCheck.ts'
 import { useEffect, useRef, useState } from 'react'
 
 import { errorCopy, streamChat } from '../lib/ai.ts'
@@ -28,8 +29,8 @@ import type { Settings } from '../lib/settings.ts'
  */
 type Props = {
   settings: Settings
-  /** 没配 API Key，回答是本地模拟的 */
-  simulated: boolean
+  modelReady: boolean
+  onConfigure: () => void
   /** 页签是否停在对话：贴底判据与 `hidden` 面板的 scrollHeight 前提都按它判 */
   tabActive: boolean
   analyzing: boolean
@@ -43,7 +44,8 @@ type Props = {
 
 export default function RailChat({
   settings,
-  simulated,
+  modelReady,
+  onConfigure,
   tabActive,
   analyzing,
   canGenerate,
@@ -97,7 +99,8 @@ export default function RailChat({
 
   const send = async () => {
     const text = chatDraft.trim()
-    if (!text || busy) return
+    if (!text || busy || ctrlRef.current) return
+    if (!modelReady) { onConfigure(); return }
     // 第 134 轮 A1（B-264）：鼠标点「发送」后钮会置灰，Chromium 把焦点还给 body；先移焦再置灰
     inputRef.current?.focus()
     const next = pushTurn(turns, 'user', text)
@@ -111,7 +114,9 @@ export default function RailChat({
     ctrlRef.current = controller
     // 第 125 轮 A1：上下文跟选区/光标走；没有编辑器就是空串（buildChatMessages 走「还没有正文」）
     const source = getChatSource()
-    const docText = source ? chatContextFor(source.blocks, source.from, source.to) : ''
+    const local = source ? chatContextFor(source.blocks, source.from, source.to, 1300) : ''
+    const overview = source ? articleExcerpt(source.blocks, 650) : ''
+    const docText = overview && !local.includes(overview) ? local + '\n文章首中尾摘录（中间有省略）：\n' + overview : local
     try {
       await streamChat({
         settings,
@@ -125,8 +130,8 @@ export default function RailChat({
     } catch (error) {
       const aborted = error instanceof DOMException && error.name === 'AbortError'
       // 第 113 轮 B-243：失败收尾撤掉从没被填过的空占位，别在记录底部留一条空框
-      if (!aborted && aliveRef.current) {
-        setChatError(errorCopy(error).text)
+      if (aliveRef.current) {
+        if (!aborted) setChatError(errorCopy(error).text)
         setTurns((previous) => dropEmptyAssistantTail(previous))
       }
     } finally {
@@ -145,12 +150,14 @@ export default function RailChat({
   const generateNotes = () => {
     const instruction = chatDraft.trim()
     if (!instruction || busy || analyzing || !canGenerate) return
+    if (!modelReady) { onConfigure(); return }
     // 第 104 轮 B-232：这句指令留在对话记录里。它没有送模型（只作分析偏好），
     // 但失败/早退（Key 错、正文太短）时读者还能照着这句重来，不是凭空清空。
     setTurns((previous) => pushTurn(previous, 'user', instruction))
     setChatDraft('')
     setChatError('')
-    onGenerateNotes(instruction)
+    const clarifications = turns.filter(turn => turn.role === 'user').slice(-4).map(turn => turn.text).join('\n').slice(-1200)
+    onGenerateNotes(clarifications ? '作者此前的提问与澄清：\n' + clarifications + '\n本轮要求：' + instruction : instruction)
   }
 
   return (
@@ -167,13 +174,14 @@ export default function RailChat({
         </button>
       </div>
 
-      {simulated && <p className="rail-chat-mock">未配置 API Key，回答是本地模拟的，不调用模型</p>}
+      {!modelReady && <button type="button" className="link-button" onClick={onConfigure}>配置模型以开始对话</button>}
+      {busy && <button type="button" className="link-button" onClick={() => ctrlRef.current?.abort()}>停止回答</button>}
 
       <div className="rail-chat-log" tabIndex={0} role="log" aria-live={busy ? 'off' : 'polite'} aria-busy={busy} aria-label="对话记录" ref={logRef}>
         {turns.length === 0 && (
           <div className="rail-empty rail-chat-empty">
             <p className="rail-empty-title">和侧灯说一句</p>
-            <p className="rail-empty-sub">让它找问题、给改法；要落正文点「生成批注」。上下文最多 2000 字：有选区用选区，没选区取光标所在段；刚打开时取开头。</p>
+            <p className="rail-empty-sub">可以一起讨论文章的前提、反例和结论。每次附上选区或光标附近内容、文章首中尾摘录，合计最多 2000 字。</p>
           </div>
         )}
         {turns.map((turn, index) => (

@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <title>Sidelight</title>
+  <defs>
+    <linearGradient id="ink" x1="0" y1="0" x2=".8" y2="1">
+      <stop stop-color="#218078"/><stop offset="1" stop-color="#083b40"/>
+    </linearGradient>
+    <linearGradient id="light" x1="0" y1="1" x2=".8" y2="0">
+      <stop stop-color="#ef922f"/><stop offset="1" stop-color="#ffe8a1"/>
+    </linearGradient>
+  </defs>
+  <rect x="5" y="5" width="246" height="246" rx="58" fill="url(#ink)"/>
+  <path fill="#fff9e9" d="M43 65Q43 59 49 60C76 62 101 72 122 92V190Q89 162 48 160Q43 160 43 154Z"/>
+  <path fill="url(#light)" d="M134 190V92Q145 81 155 77Q161 74 161 82V139Q161 144 157 148Q142 167 134 190Z"/>
+  <path fill="url(#light)" d="M145 193Q161 147 207 120Q213 117 213 124V161Q213 166 208 166Q174 170 145 193Z"/>
+  <path fill="#ffe3a1" d="M198 34C202 59 206 65 230 70C206 75 202 81 198 106C194 81 190 75 166 70C190 65 194 59 198 34Z"/>
+  <path fill="#135656" d="M51 69L93 111L86 118Z"/>
+  <circle cx="90" cy="115" r="11" fill="#135656"/>
+</svg>

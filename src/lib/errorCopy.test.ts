@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { errorCopy, mockItems, ModelRequestError } from './ai.ts'
+import { errorCopy, ModelRequestError } from './ai.ts'
+import { DEFAULT_SETTINGS } from './settings.ts'
+import { streamAnnotations } from './ai.ts'
 import type { ContextPayload } from './context.ts'
 
 const payload = (selection: string): ContextPayload => ({
@@ -60,12 +62,17 @@ test('原始响应只进 detail，不进文案', () => {
   assert.ok(!copy.text.includes('upstream said no'))
 })
 
-test('模拟分析：短段落也带一条意图说明（否则收尾误报格式错）', () => {
-  const items = mockItems(payload('这是一句用来触发模拟分析的短句。'))
-  assert.equal(items.filter((item) => item.kind === 'meta').length, 1)
+
+test('短段落未配置密钥时引导设置，不返回假意图', async () => {
+  await assert.rejects(streamAnnotations({
+    settings: DEFAULT_SETTINGS, context: payload('这是一句短句。'), onDelta: () => assert.fail('不生成模拟内容')
+  }), error => errorCopy(error).action === 'settings')
 })
 
-test('模拟分析：多句分支的意图说明只有一条', () => {
-  const items = mockItems(payload('第一句用来做模拟分析。第二句也足够长，凑成两段。'))
-  assert.equal(items.filter((item) => item.kind === 'meta').length, 1)
+test('多句分析遇到服务器失败时可重试，不降级为模拟批注', async t => {
+  t.mock.method(globalThis, 'fetch', async () => new Response('failed', {status: 502}))
+  await assert.rejects(streamAnnotations({
+    settings: {...DEFAULT_SETTINGS, apiKey: 'test-only'}, context: payload('第一句。第二句。'),
+    onDelta: () => assert.fail('不生成模拟内容'),
+  }), error => errorCopy(error).action === 'retry')
 })

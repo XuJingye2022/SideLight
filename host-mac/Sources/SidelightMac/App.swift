@@ -76,11 +76,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
 
         let queued = pendingPaths
         pendingPaths = []
-        for path in queued { openPath(path) }
+        for path in queued { loadPath(path) }
 
         let args = CommandLine.arguments.dropFirst()
         if let path = args.first(where: { !$0.hasPrefix("-") }), FileManager.default.fileExists(atPath: path) {
-            openPath(path)
+            loadPath(path)
         }
     }
 
@@ -207,6 +207,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
             pendingPaths.append(path)
             return
         }
+        // Finder、原生菜单和拖入都可能绕过页面的切换确认。
+        readDirty { [weak self] dirty in
+            guard let self = self else { return }
+            guard dirty == "0", !self.closePending else {
+                self.showError("当前文档还不能切换，请先保存改动，再打开其他文件。")
+                return
+            }
+            self.loadPath(path)
+        }
+    }
+
+    private func loadPath(_ path: String) {
         do {
             try store.open(path: path)
             let docName = (store.docJSON()?["fileName"] as? String) ?? "Sidelight"
@@ -286,6 +298,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         let id = body["id"] as? String ?? UUID().uuidString
 
         switch type {
+        case "doc-reload":
+            do {
+                let doc = try store.reload(docId: body["docId"] as? String ?? "")
+                send(["v": 1, "type": "doc-reload-result", "id": id, "ok": true, "doc": doc])
+            } catch {
+                send(["v": 1, "type": "doc-reload-result", "id": id, "ok": false,
+                      "error": (error as? HostError)?.rawValue ?? "IO"])
+            }
         case "save":
             let text = body["text"] as? String ?? ""
             if let error = store.save(text: text) {
@@ -295,6 +315,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
                       "bytes": meta["size"] as? Int ?? 0, "mtime": meta["mtime"] as? Int64 ?? 0])
             } else {
                 send(["v": 1, "type": "save-result", "id": id, "ok": false, "error": "IO"])
+            }
+
+        case "annotations-save":
+            guard body["path"] == nil, body["fileName"] == nil, body["file"] == nil,
+                  let text = body["text"] as? String else {
+                send(["v": 1, "type": "annotations-save-result", "id": id, "ok": false, "error": "BAD_REQUEST"])
+                return
+            }
+            let (error, mtime, bytes) = store.saveAnnotations(text: text)
+            if let error = error {
+                send(["v": 1, "type": "annotations-save-result", "id": id, "ok": false, "error": error])
+            } else {
+                send(["v": 1, "type": "annotations-save-result", "id": id, "ok": true, "bytes": bytes, "mtime": mtime])
             }
 
         case "draft-save":
@@ -380,10 +413,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         case "close-answer":
             handleCloseAnswer(body)
 
-        case "workspace-open", "workspace-restore", "workspace-restore-last", "workspace-list", "workspace-read", "workspace-write", "workspace-create", "workspace-delete", "workspace-rename", "workspace-stat", "workspace-same", "workspace-touch":
+        case "workspace-open", "workspace-restore", "workspace-restore-last", "workspace-list", "workspace-read", "workspace-write", "workspace-create", "workspace-delete", "workspace-recycle", "workspace-rename", "workspace-stat", "workspace-same", "workspace-touch":
             send(MacWorkspace.handle(type: type, id: id, body: body))
 
         case "forget":
+            store.forget()
             closePending = false
 
         default:
@@ -461,6 +495,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         switch action {
         case "cancel":
             closePending = false
+        case "workspace-close":
+            allowClose = true
+            closePending = false
+            window.performClose(nil)
         case "discard":
             _ = store.clearDraft()
             allowClose = true

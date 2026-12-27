@@ -118,6 +118,9 @@ final class HTTPServer {
             }
             return Self.json(404, ["v": 1, "exists": false], headOnly: headOnly)
         }
+        if target == "/__annotations" {
+            return Self.json(200, store.annotationsJSON(), headOnly: headOnly)
+        }
         if target == "/__recent" {
             return Self.json(200, store.recentJSON(), headOnly: headOnly)
         }

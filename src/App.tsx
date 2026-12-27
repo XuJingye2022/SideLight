@@ -57,11 +57,11 @@ import { useDialogFocus } from './components/useDialogFocus.ts'
 import { gitBranchLabel } from './lib/git.ts'
 import { useGitController } from './lib/gitController.ts'
 import { deriveGitUi, type GitUiAction, type GitWorkspaceKind } from './lib/gitState.ts'
+import { articleExcerpt, checkEvidence, factQuery } from './lib/factCheck.ts'
 import { errorCopy, messageOf, streamAnnotations, streamChat, type ChatMessage } from './lib/ai.ts'
 import {
   autoVerifyTargets,
   runVerifyPool,
-  verifyQuery,
   VERIFY_CONCURRENCY,
   type VerifyState,
 } from './lib/autoVerify.ts'
@@ -69,7 +69,8 @@ import {
   agentReply,
   buildTextIndex,
   collectDocNotes,
-  findRange,
+  safeQuoteRange,
+  offsetForPosition,
   locateMarkdownLine,
   parseAnnotationStore,
   parseStream,
@@ -85,12 +86,13 @@ import {
   type ParsedAnnotation,
   type ReviewStatus,
 } from './lib/annotations.ts'
-import { cacheKey, legacyKeyFor, readCache, readCacheText, removeCache, writeCache } from './lib/cache.ts'
+import { cacheKey, readCache, readCacheText, removeCache, writeCache } from './lib/cache.ts'
 import { buildChunkContext, buildContext, splitSelection, type Block, type ContextPayload } from './lib/context.ts'
 import { AnnotationDecorations, renderAnnotations, renderFind, renderFocus } from './lib/decorations.ts'
 import { MathInputRules } from './lib/mathInput.ts'
 import { normalizeForBaseline } from './lib/baseline.ts'
-import { diskSnapshot, reusableDiskText, type DiskSnapshot } from './lib/saveDisk.ts'
+import { byRecency, clearHistory } from './lib/reading.ts'
+import { useReading } from './lib/useReading.ts'
 import { describeSaveFailure, isWriteDenied, writeReasonOf } from './lib/saveError.ts'
 import { renameFile, validateDocName } from './lib/rename.ts'
 import { inTableAncestry, typingBlockMarkerInCell } from './lib/tableScope.ts'
@@ -99,7 +101,6 @@ import { activeLosses, baselineLosses, countReferenceDefinitions, hasReferenceDe
 import { ensureKatex } from './lib/katexLazy.ts'
 import { MermaidPreview } from './lib/mermaidPreview.ts'
 import { createToc } from './lib/tocRender.ts'
-import { nextRestoreEntry, restoreLabel, type RestoreEntry } from './lib/restoreEntry.ts'
 import { migrateAnnotations, migrateRevisions, migrationOf, writeRevision } from './lib/revisions.ts'
 import { eqDelimiterReveal, mathReveal } from './lib/mathReveal.ts'
 import { SidelightBlockMath, SidelightInlineMath, enterMathEdit } from './lib/mathNodeView.ts'
@@ -108,15 +109,16 @@ import { hasTocSource } from './lib/toc.ts'
 import { createHeadingMarks, headingMarksKey, planHeadingNumberWrites } from './lib/headingMarks.ts'
 import { normalizeHeadingNumberTemplates } from './lib/headingNumbers.ts'
 import { headingGutterFits } from './lib/headingGutter.ts'
-import { findAll, type Match } from './lib/find.ts'
+import { disjointMatches, findAll, findText, globalMatchIndex, type Match } from './lib/find.ts'
+import { previewIndex, replaceSourceText, revealSource } from './lib/findView.ts'
 import { replaceNoticeText } from './lib/findBarState.ts'
 import type { SearchHit } from './lib/globalSearch.ts'
 // 只借类型：diffView 本体仍只在懒 chunk 里
 import type { DiffRow } from './lib/diffView.ts'
 import { applyReplacements, type ReplaceRange } from './lib/replaceRanges.ts'
-import { extractFootnotes, joinFootnotes } from './lib/footnotes.ts'
-import { joinFrontmatter, leadingNewlines, splitFrontmatter } from './lib/frontmatter.ts'
-import { applyRepairs, serializeDocument } from './lib/serializeDocument.ts'
+import { extractFootnotes } from './lib/footnotes.ts'
+import { splitFrontmatter } from './lib/frontmatter.ts'
+import { serializeDocument } from './lib/serializeDocument.ts'
 import { escapeHtmlForParse } from './lib/html.ts'
 import { inlineMarks } from './lib/inlineHtmlTags.ts'
 import { inlineSyntaxMarks } from './lib/inlineSyntax.ts'
@@ -168,11 +170,14 @@ import { ResolvingImage } from './lib/assetImage.ts'
 import { consumeOpenResult, onExternalOpenFailure } from './lib/externalLink.ts'
 import { getHostTransport, type HostTransport } from './lib/hostBridge.ts'
 import {
+  createFreshFile, recycleWorkspaceFile,
   clearHostWorkspaceSession,
   hostDirectoryHandle,
   hostTokenOf,
   isHostBackedHandle,
   loadHostWorkspaceSession,
+  markFsaWorkspace,
+  prefersFsaWorkspace,
   restoreLastHostWorkspace,
   restoreHostWorkspace,
   saveHostWorkspaceSession,
@@ -268,23 +273,6 @@ function reasonOf(error: unknown): string {
   return '原因未知'
 }
 
-/** 文档位置 → 文本下标（buildTextIndex 的 text 与文档位置不是同一坐标系） */
-function offsetForPosition(index: { positions: number[] }, position: number): number {
-  let low = 0
-  let high = index.positions.length - 1
-  let best = 0
-  while (low <= high) {
-    const mid = (low + high) >> 1
-    if (index.positions[mid] <= position) {
-      best = mid
-      low = mid + 1
-    } else {
-      high = mid - 1
-    }
-  }
-  return best
-}
-
 type SelectionState = {
   chars: number
   /** 选区的字数：中日韩字 + 拉丁词，与字数明细的选区行同口径 */
@@ -335,6 +323,9 @@ type PendingConfirm = {
 /** 宿主文档的解析上限：marked 的行内正则对超长单行会在 8 MB 左右爆栈，这里留余量 */
 const MAX_HOST_DOC_LENGTH = 6 * 1024 * 1024
 type HostDocResponse = {
+  docId?: string
+  workspaceToken?: string
+  workspacePath?: string
   v?: number
   ok?: boolean
   text?: string
@@ -482,8 +473,7 @@ export default function App() {
   /** 自定义快捷键（第 89 轮 B-107）：窗口 keydown 监听器常驻，键位表从这里读最新值 */
   const keybindingsRef = useRef<Keybindings>(settings.keybindings)
   keybindingsRef.current = settings.keybindings
-  // 没配 Key 时走本地模拟流，界面必须明说，否则用户会以为模型读过文章
-  const simulated = !hasKey(settings)
+  const modelReady = hasKey(settings)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [shortcutsOpen, setShortcutsOpen] = useState(false)
   /** issue #5：独立的「文件 → Git…」对话框；不占右栏 tab，关闭即卸载 */
@@ -527,14 +517,6 @@ export default function App() {
   const [analysisGoal, setAnalysisGoal] = useState('')
   const [unresolved, setUnresolved] = useState(0)
   const [notice, setNotice] = useState<Notice | null>(null)
-  /**
-   * 删除后的恢复入口（第 84 轮 B-142）：与单槽 `notice` 分开保存。
-   * toast 会被下一条保存提示换掉，这里的状态不受影响，状态栏 chip 一直可撤销。
-   */
-  const [restoreEntry, setRestoreEntry] = useState<RestoreEntry | null>(null)
-  const restoreEntryRef = useRef<RestoreEntry | null>(null)
-  // 渲染期同步（与 refreshTreeRef 同一写法）：撤销回调拿 ref 读最新入口，不必进依赖数组
-  restoreEntryRef.current = restoreEntry
   const [activeId, setActiveId] = useState<string | null>(null)
   const [selection, setSelection] = useState<SelectionState>({ chars: 0, words: 0, from: 0, to: 0, source: 'paragraph' })
   const [tops, setTops] = useState<Record<string, number>>({})
@@ -586,8 +568,9 @@ export default function App() {
   const [findOpen, setFindOpen] = useState(false)
   const [query, setQuery] = useState('')
   const [replacement, setReplacement] = useState('')
-  const [matches, setMatches] = useState<Match[]>([])
-  const [matchIndex, setMatchIndex] = useState(0)
+  const [requestedIndex, setMatchIndex] = useState(0)
+  const [previewArticle, setPreviewArticle] = useState<HTMLElement | null>(null)
+  const [jump, setJump] = useState<{ hit: SearchHit; term: string; snapshot: string } | null>(null)
   /** 查找条的两个开关：会话内有效，不落盘（与 Typora 一致） */
   const [findCaseSensitive, setFindCaseSensitive] = useState(false)
   const [findWholeWord, setFindWholeWord] = useState(false)
@@ -723,6 +706,9 @@ export default function App() {
   const [statsDetail, setStatsDetail] = useState<{ text: string; selection: string; paragraphs?: number; frontmatter?: boolean } | null>(null)
 
   const abortRef = useRef<AbortController | null>(null)
+  const verifyControllers = useRef(new Map<string, AbortController>())
+  const verifyBatch = useRef(0)
+  const retryAnalysis = useRef<(() => void) | null>(null)
   const chatAbortRef = useRef<AbortController | null>(null)
   const railRef = useRef<HTMLDivElement | null>(null)
   const scrollRef = useRef<HTMLDivElement | null>(null)
@@ -736,7 +722,7 @@ export default function App() {
   const railReopenRef = useRef<HTMLButtonElement | null>(null)
   /** 第 143 轮 B1：Esc/关闭对比后焦点回「文件 ▾」（对比已搬进文件菜单，原「对比」钮不再常驻） */
   const diffScrollRef = useRef(0)
-  const analyzeRef = useRef<() => void>(() => {})
+  const analyzeRef = useRef<(instruction?: string, target?: {from: number; to: number}) => void>(() => {})
   /** 目录条目的跳转入口（第 58 轮 B-106）：jumpTo 声明在 useEditor 之后，用 ref 转一手 */
   const jumpToRef = useRef<(item: OutlineItem) => void>(() => {})
   const typewriterRef = useRef<() => void>(() => {})
@@ -771,7 +757,7 @@ export default function App() {
   /** 另存为拿到的落点：第二次保存直接写它，不再弹选择器 */
   const saveTargetRef = useRef<FileWriteTarget | null>(null)
   /** 磁盘上现在是什么（第 51 轮 F1）：对得上就不整篇读回旧文件；null 表示不知道 */
-  const diskRef = useRef<DiskSnapshot | null>(null)
+  const diskRef = useRef<string | null>(null)
   /** 整页缩放（第 51 轮 B-001）：滚轮/键位连按时要读到刚算出的值，不能等重渲染 */
   const pageZoomRef = useRef(settings.pageZoom)
   /** 「另存为」的入口：提示条上的按钮与文件菜单都用它 */
@@ -784,7 +770,7 @@ export default function App() {
   const writeDraftFallbackRef = useRef<(text: string) => void>(() => {})
   /** 当前正文的序列化结果（onUpdate 里做基线比较用，避开 useCallback 的声明顺序） */
   const contentRef = useRef<() => string>(() => '')
-  const acceptedRef = useRef<Array<{ annotation: Annotation; from: number; to: number; replacement: string }>>([])
+  const acceptedRef = useRef<Array<{ annotation: Annotation; from: number }>>([])
   const fileRef = useRef<WorkspaceFileNode | null>(null)
   const workspaceRef = useRef<Workspace | null>(null)
   const openLinkRef = useRef<(anchor: HTMLAnchorElement, pos: number) => void>(() => {})
@@ -800,6 +786,12 @@ export default function App() {
   const draftTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   /** 宿主草稿：generation 用过期的回包一律丢弃 */
   const draftGenerationRef = useRef(0)
+  const draftQueue = useRef(Promise.resolve())
+  const enqueueDraft = useCallback((task: () => Promise<void>) => {
+    const next = draftQueue.current.then(task)
+    draftQueue.current = next.catch(() => {})
+    return next
+  }, [])
   const draftPendingRef = useRef<{ id: number; generation: number; ack: Promise<void>; resolve: () => void } | null>(null)
   const nextDraftIdRef = useRef(0)
   const draftSuppressedRef = useRef(false)
@@ -877,7 +869,20 @@ export default function App() {
   const contentVersionRef = useRef(0)
   const savedContentVersionRef = useRef(0)
   const lastResentVersionRef = useRef(-1)
-  const draftPromptTokenRef = useRef<string | null>(null)
+  const readSequence = useRef(0)
+  const hostFileId = useRef('')
+  const [legacyHighlight, setLegacyHighlight] = useState<{ root: FileSystemDirectoryHandle; path: string } | null>(null)
+  const [externalChange, setExternalChange] = useState(false)
+  const conflictRef = useRef(false)
+  const conflict = useCallback((active: boolean) => {
+    conflictRef.current = active
+    setExternalChange(active)
+    if (active) {
+      cancelAutoSaveRef.current()
+      setPendingSwitch(null)
+      setAutoSaveState('external')
+    }
+  }, [])
   const annotationsHydratedRef = useRef(false)
   /** 批注写盘防抖（第 129 轮 B-255）：待写的身份在调度那一刻就固定，切篇前 flush */
   const annotationsTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -916,17 +921,15 @@ export default function App() {
           })
           return
         }
-        if (!pending.space || !pending.path || !pending.name) return
+        if (!pending.space || !pending.path?.includes('/') || !pending.name) return
         const dir = await parentDirectory(pending.space, pending.path).catch(() => null)
         if (!dir) return
         const key = cacheKey(pending.name)
         if (pending.store.annotations.length === 0 && pending.store.notes.length === 0) {
-          await removeCache(dir, 'annotations', key)
+          await removeCache(dir, 'annotations', key, pending.name)
           return
         }
         await writeAnnotationStore(dir, key, pending.store, false)
-        const legacy = legacyKeyFor(pending.name)
-        if (legacy) await removeCache(dir, 'annotations', legacy)
       } catch {
         // 写不进去只影响下次恢复，用户的正文与批注仍在内存里
       }
@@ -970,10 +973,10 @@ export default function App() {
       // 有磁盘目录时，再往 .sidelight/drafts 写一份。
       const file = fileRef.current
       const space = workspaceRef.current
-      if (file?.path && space) {
+      if (file?.path.includes('/') && space) {
         if (draftTimerRef.current) clearTimeout(draftTimerRef.current)
         draftTimerRef.current = setTimeout(() => {
-          void (async () => {
+          void enqueueDraft(async () => {
             // 保存成功会清掉这个计时器并推进代际；已经在飞的一轮要在每个 await 后自己复查。
             const targetPath = file.path
             const generation = draftGenerationRef.current
@@ -987,14 +990,7 @@ export default function App() {
             if (!dir || stale()) return
             const key = cacheKey(file.name)
             await writeCache(dir, 'draft', key, text)
-            // writeCache 内部还有几段 await：保存可能就落在里面，这里补删刚写下的草稿
-            if (stale()) {
-              await removeCache(dir, 'draft', key)
-              return
-            }
-            const legacy = legacyKeyFor(file.name)
-            if (legacy) await removeCache(dir, 'draft', legacy)
-          })()
+          }).catch(() => {})
           // 第 63 轮 B1（B-120）：2 s 自动保存先跑，成功会清掉这个计时器；这里只做兜底。
           // 原来 800 ms 会让每次停笔先写一份整篇草稿（kb100 实测两次整篇写盘共 72,057 B）。
         }, 2500)
@@ -1002,26 +998,9 @@ export default function App() {
     },
     [persistDocKey, sourceMode],
   )
-  /**
-   * 记下「磁盘上现在是什么」（第 51 轮 F1）：保存前用它判断要不要整篇读回旧文件。
-   * 传 null 表示不知道（宿主文档、正文已不可信）；没有句柄也记不了。
-   * `''` 是有效正文（空文件），不能被当成「不知道」。
-   */
+  // 写入前比较内容，时间戳和大小相同也不能证明文件没变。
   const rememberDisk = useCallback((text: string | null, handle?: FileSystemFileHandle | null) => {
-    if (text === null || !handle) {
-      diskRef.current = null
-      return
-    }
-    const entry = diskSnapshot(text)
-    diskRef.current = entry
-    // mtime 只能异步补；补不上就留 null，保存时退回读全文，绝不复用不可靠的缓存
-    void handle
-      .getFile()
-      .then((file) => {
-        if (diskRef.current !== entry) return
-        entry.mtime = file.lastModified
-      })
-      .catch(() => undefined)
+    diskRef.current = handle ? text : null
   }, [])
 
   const saveTimersRef = useRef(new Map<number, ReturnType<typeof setTimeout>>())
@@ -1069,10 +1048,11 @@ export default function App() {
   const cacheDirFor = useCallback(async (): Promise<FileSystemDirectoryHandle | null> => {
     const space = workspaceRef.current
     const file = fileRef.current
-    if (!space || !file?.path) return null
+    if (!space || !file?.path.includes('/')) return null
     return parentDirectory(space, file.path)
   }, [])
-  const insertImageRef = useRef<(file: File) => void>(() => {})
+  const insertImageRef = useRef<(file: File, pos?: number) => void>(() => {})
+  const imageQueue = useRef(Promise.resolve())
   const imageInputRef = useRef<HTMLInputElement | null>(null)
   const frontmatterRef = useRef(initial.frontmatter)
   const footnotesRef = useRef(initial.footnotes)
@@ -1378,7 +1358,8 @@ export default function App() {
         const files = Array.from(event.dataTransfer?.files ?? []).filter((file) => file.type.startsWith('image/'))
         if (files.length === 0) return false
         event.preventDefault()
-        for (const file of files) insertImageRef.current(file)
+        const pos = _view.posAtCoords({ left: event.clientX, top: event.clientY })?.pos
+        for (const file of files) insertImageRef.current(file, pos)
         return true
       },
       /**
@@ -1484,8 +1465,9 @@ export default function App() {
       deriveTimerRef.current = setTimeout(() => {
         deriveTimerRef.current = null
         // 脏 = 当前正文与保存基线不等：撤销回原样会自动变干净，不再要求必存一次
+        const draft = contentRef.current()
         if (baselineRef.current !== null) {
-          const dirtyNow = contentRef.current().replace(/\r\n/g, '\n') !== baselineRef.current
+          const dirtyNow = draft.replace(/\r\n/g, '\n') !== baselineRef.current
           if (dirtyNow !== dirtyRef.current) {
             dirtyRef.current = dirtyNow
             setDirty(dirtyNow)
@@ -1494,16 +1476,6 @@ export default function App() {
             if (!dirtyNow) discardDraftRef.current(docNameRef.current)
           }
         }
-        const original = rawTextRef.current
-        // 与保存链共用同一条修复链（第 58 轮 A2）：收进 applyRepairs，草稿不再漏修某一族
-        const body = applyRepairs(current.getMarkdown(), original)
-        const draft = joinFrontmatter(
-          frontmatterRef.current,
-          joinFootnotes(body, footnotesRef.current),
-          original ? leadingNewlines(splitFrontmatter(original).body) : undefined,
-        )
-
-        // 停笔草稿三支（第 66 轮 B-143）：与源码态共用一份排程，localStorage / 宿主 / `.sidelight/drafts`
         scheduleDraftRef.current(draft)
       }, 300)
 
@@ -1527,7 +1499,17 @@ export default function App() {
       requestAnimationFrame(() => typewriterRef.current())
     },
   })
-
+  const reading = useReading(editor, scrollRef, workspace?.rootHandle)
+  const resumeView = useCallback((text: string) => (mode: 'source' | 'preview') => {
+    if (dirtyRef.current || rawTextRef.current !== text) return
+    if (mode === 'source') enterSourceFor(text, true)
+    else if (!hasReferenceDefinitions(text)) {
+      setSourceText(text)
+      setViewMode('preview')
+      setFocusMode(false)
+      setTypewriterMode(false)
+    }
+  }, [enterSourceFor])
   // issue #4：设置里的标题显示改了 → 更新 ref（插件每次 apply 现读），再派一条 refresh meta 让插件重算装饰。
   // 不用 addToHistory / docChanged 的事务不置脏；签名没变时 apply 只回上一个 state，不白扫文档。
   useEffect(() => {
@@ -1718,7 +1700,11 @@ export default function App() {
       void flushAnnotationWrite()
       if (!editor || typeof data.text !== 'string') return
       // 宿主只有 /__doc，没有目录句柄：清掉上一篇工作区文档的路径，图片一律不解析
+      conflict(false)
+      acceptedRef.current = []
+      hostFileId.current = data.docId ?? ''
       setAssetDocPath('')
+      reading.start(data.workspacePath ? fileRef.current : null, workspaceRef.current?.rootHandle, data.docId, resumeView(data.text))
       const writable = data.readOnly !== true
       // 早于下面的 setMarkdown：NodeView 在 dispatch 里同步创建，宿主流派要现成能拿到 /__asset
       markHostMode(true)
@@ -1842,8 +1828,11 @@ export default function App() {
             show('上次的文件夹已经不可用，已退回普通文档。')
             return
           }
+          if (cancelled) return
+          workspaceRef.current = next
           setWorkspace(next)
           setSidebarTab('files')
+          if (!session.path) return
           const target = flattenFiles(next.root).find((file) => file.path === session.path)
           if (!target) {
             show('上次打开的文件不在了，已恢复文件夹但没有打开正文。')
@@ -1872,12 +1861,13 @@ export default function App() {
     type HostWorkspaceStartup = ({ kind: 'host' } & RestoredHostWorkspace) | { kind: 'none'; notice: string | null }
 
     /**
-     * 启动第一步（先于 /__doc 发出）：宿主 last → localStorage 旧 token → （调用方再走 FSA 会话）。
+     * 上次显式选择 FSA 目录时直接走句柄恢复。其余启动先于 /__doc 发出：宿主 last → localStorage 旧 token → （调用方再走 FSA 会话）。
      * 只恢复工作区树并 setWorkspace，不碰正文与 activeFile；失败原因留在 notice 里，等列表/正文就位后再提示。
      */
     const restoreHostWorkspaceTree = async (): Promise<HostWorkspaceStartup> => {
-      if (!host) return { kind: 'none', notice: null }
+      if (!host || prefersFsaWorkspace()) return { kind: 'none', notice: null }
       let notice: string | null = null
+      const saved = loadHostWorkspaceSession()
       let lastOk = false
       try {
         const last = await restoreLastHostWorkspace(host)
@@ -1892,8 +1882,10 @@ export default function App() {
             setWorkspace(next)
             setSidebarTab('files')
             // 页面 localStorage 只做旧版镜像/后备，真正独立的是宿主 workspaces.json 里的 last。
-            saveHostWorkspaceSession({ token: last.token, name: last.name, path: last.path })
-            return { kind: 'host', workspace: next, path: last.path, via: 'last' }
+            // Windows 0.35.1 漏接 touch，宿主只记住目录。仅从同一 token 的镜像补回文件。
+            const path = last.path || (saved?.token === last.token ? saved.path : '')
+            saveHostWorkspaceSession({ token: last.token, name: last.name, path })
+            return { kind: 'host', workspace: next, path, via: 'last' }
           } catch {
             notice = '上次的文件夹暂时读不到，请重新打开文件夹。'
           }
@@ -1906,7 +1898,6 @@ export default function App() {
         notice = '没能恢复上次的文件夹，请重新打开文件夹。'
       }
       // 后备一：旧版 localStorage 里的宿主 token（last 没有记录/读树失败/宿主是旧版时仍尽量恢复）。
-      const saved = loadHostWorkspaceSession()
       if (saved) {
         try {
           const restored = await restoreHostWorkspace(saved.token, host)
@@ -2034,11 +2025,23 @@ export default function App() {
           }
         }
         if (workspaceReady && !cancelled) {
-          const fileName = data.fileName ?? ''
-          // 只认唯一文件名匹配：/__doc 不暴露宿主绝对路径；多个同名文件时不猜，避免选错。
-          const matches = flattenFiles(workspaceReady.root).filter((file) => file.name === fileName)
+          // 旧宿主缺少文档标识。上次会话路径和正文都吻合时仅高亮，不绑定写入或删除句柄。
+          if (!data.docId && !workspaceReady.hostToken && workspaceReady.rootHandle) {
+            const session = await loadSession()
+            if (session?.kind === 'workspace' && await session.handle.isSameEntry(workspaceReady.rootHandle)) {
+              const candidate = flattenFiles(workspaceReady.root).find(file =>
+                file.path === session.path && file.name === data.fileName)
+              if (candidate && await readNode(candidate) === data.text && !cancelled) {
+                setLegacyHighlight({ root: workspaceReady.rootHandle, path: candidate.path })
+              }
+            }
+          }
+          const matches = data.workspacePath && data.workspaceToken === workspaceReady.hostToken
+              ? flattenFiles(workspaceReady.root).filter(file => file.path.split('/').slice(1).join('/') === data.workspacePath)
+              : []
           if (matches.length === 1) {
             hostFile = matches[0]
+            fileRef.current = hostFile
             setActiveFile(hostFile)
             hostDir = await parentDirectory(workspaceReady, hostFile.path)
             // 宿主文件在树内：last.path 跟着指向它（打开文件也算最近文件）；在树外则保持原 last.path 不动。
@@ -2068,7 +2071,9 @@ export default function App() {
         if (!loaded) {
           const response = await fetch('/__annotations', { cache: 'no-store' })
           if (response.ok) {
-            const store = parseAnnotationStore(await response.text())
+            const raw = await response.text()
+            const envelope = JSON.parse(raw)
+            const store = parseAnnotationStore(typeof envelope?.text === 'string' ? envelope.text : raw)
             if (!cancelled) {
               setAnnotations(store.annotations)
               setDocNotes(store.notes)
@@ -2186,19 +2191,29 @@ export default function App() {
    */
   const verifyOne = useCallback(
     async (annotation: Annotation, silent: boolean): Promise<boolean> => {
+      const query = annotation.selectionQuery || factQuery(annotation) || (silent ? '' : annotation.quote.slice(0, 200))
+      if (!query) return false
       const provider = settings.searchProvider
       const apiKey = settings.searchApiKey.trim()
       if (provider === 'off' || apiKey.length === 0) return false
 
+      const controller = new AbortController()
+      verifyControllers.current.get(annotation.id)?.abort()
+      verifyControllers.current.set(annotation.id, controller)
       setVerifyStates((previous) => ({ ...previous, [annotation.id]: 'verifying' }))
       try {
         // 按需加载（第 136 轮体积）：三种搜索服务只在真的核对了才进来，不进首屏
         const { searchWeb } = await import('./lib/search.ts')
-        const sources = await searchWeb({ provider, apiKey }, verifyQuery(annotation))
-        setAnnotations((previous) =>
-          previous.map((item) => (item.id === annotation.id ? { ...item, sources } : item)),
-        )
+        const sources = await searchWeb({ provider, apiKey }, query, controller.signal)
+        if (controller.signal.aborted) return false
         const found = sources.length > 0
+        const verification = annotation.selectionQuery || !hasKey(settings)
+          ? (found ? '搜索结果，尚未核实。' : '未核实。没有找到相关来源。')
+          : await checkEvidence(settings, annotation.quote, sources, controller.signal)
+        if (controller.signal.aborted) return false
+        setAnnotations((previous) =>
+          previous.map((item) => (item.id === annotation.id ? { ...item, sources, verification } : item)),
+        )
         setVerifyStates((previous) => {
           const next = { ...previous }
           // 拿到出处的卡不再留按钮；没搜到按失败算，保留「重新核对」
@@ -2209,12 +2224,17 @@ export default function App() {
         if (!silent) show(found ? `找到 ${sources.length} 条出处` : '没有找到可用的出处')
         return found
       } catch (error) {
+        if (controller.signal.aborted) return false
+        setAnnotations(previous => previous.map(item => item.id === annotation.id
+          ? { ...item, sources: [], verification: '未核实。请求失败，请重新核对。' } : item))
         setVerifyStates((previous) => ({ ...previous, [annotation.id]: 'failed' }))
         setNotice({ text: messageOf(error), kind: 'error' })
         return false
+      } finally {
+        if (verifyControllers.current.get(annotation.id) === controller) verifyControllers.current.delete(annotation.id)
       }
     },
-    [settings.searchProvider, settings.searchApiKey, show],
+    [settings, show],
   )
 
   /**
@@ -2224,7 +2244,8 @@ export default function App() {
   const autoVerify = useCallback(
     (fresh: readonly Annotation[]) => {
       if (settings.searchProvider === 'off' || settings.searchApiKey.trim().length === 0) return
-      const targets = autoVerifyTargets(fresh)
+      const batch = verifyBatch.current
+      const targets = autoVerifyTargets(fresh).filter(item => factQuery(item))
       if (targets.length === 0) return
       // 排队中的卡也先显示「核对中…」：并发只有 2，轮不到的那几条别还写着「联网核对」被点第二次
       setVerifyStates((previous) => {
@@ -2233,15 +2254,52 @@ export default function App() {
         return next
       })
       void runVerifyPool(targets, VERIFY_CONCURRENCY, async (annotation) => {
-        await verifyOne(annotation, true)
+        if (batch === verifyBatch.current) await verifyOne(annotation, true)
       })
     },
     [settings.searchProvider, settings.searchApiKey, verifyOne],
   )
 
-  const runAnalysis = useCallback(async (instruction?: string) => {
-    if (!editor || analyzing || viewMode !== 'edit') return
+  const stopChecks = useCallback(() => {
+    verifyBatch.current++
+    for (const controller of verifyControllers.current.values()) controller.abort()
+    verifyControllers.current.clear()
+    setVerifyStates({})
+  }, [])
+
+  const searchSelection = () => {
+    if (!editor || viewMode !== 'edit') return
     const { from, to } = editor.state.selection
+    const selectionQuery = editor.state.doc.textBetween(from, to, ' ').trim().slice(0, 200)
+    if (!selectionQuery) return
+    const index = buildTextIndex(editor.state.doc)
+    const start = offsetForPosition(index, from)
+    const quote = editor.state.doc.textBetween(from, to, '\n').split('\n').find(line => line.trim())?.slice(0, 80)
+    if (!quote) return
+    const [hit] = resolveAnnotations([{kind: 'evaluation', quote, note: '选区搜索 · ' + selectionQuery}], index,
+      {start, end: offsetForPosition(index, to)})
+    if (!hit) { show('请选中一段连续的文字再搜索。'); return }
+    const card = { ...hit, selectionQuery }
+    setAnnotations(previous => [...previous, card])
+    setRailTab('notes')
+    setRailCollapsed(false)
+    if (window.matchMedia('(max-width: 1119px)').matches) openRail()
+    void verifyOne(card, false)
+  }
+
+  const runAnalysis = useCallback(async (instruction?: string, target?: {from: number; to: number}) => {
+    if (!editor || abortRef.current || viewMode !== 'edit') return
+    if (!hasKey(settings)) { setSettingsOpen(true); return }
+    const { from, to } = target ?? editor.state.selection
+    const original = editor.state.doc
+    const docId = activeDocIdRef.current
+    retryAnalysis.current = () => {
+      if (docId !== activeDocIdRef.current || !editor.state.doc.eq(original)) {
+        show('正文已变化，请重新选择要分析的内容。')
+        return
+      }
+      void analyzeRef.current(instruction, {from, to})
+    }
     const blocks = readBlocks(editor)
     const context = buildContext(blocks, from, to)
     if (!context.selection.trim()) {
@@ -2250,10 +2308,12 @@ export default function App() {
     }
 
     setNotice(null)
-    setUnresolved(0)
-    setDocNotes([])
-    setAnalysisGoal('')
+    stopChecks()
     setAnalyzing(true)
+    let nextGoal = ''
+    let unresolvedCount = 0
+    const windows: Array<{start: number; end: number; items: Annotation[]}> = []
+    const overallItems: Annotation[] = []
 
     const index = buildTextIndex(editor.state.doc)
 
@@ -2270,7 +2330,7 @@ export default function App() {
     const pushNotes = (notes: DocNote[]) => {
       if (notes.length === 0) return
       runNotes.push(...notes)
-      setDocNotes([...runNotes])
+
     }
 
     const controller = new AbortController()
@@ -2283,11 +2343,6 @@ export default function App() {
       const windowEnd = Math.max(offsetForPosition(index, rangeTo), start)
       let cursor = start
       let buffer = ''
-      /**
-       * 窗口开始前的 pending 快照：当「可复用池」。同窗口第 2/3 条批注重跑时靠它找回旧 id，
-       * 用户手改过的档位（priorityManual）才不会被新 id 冲掉（第 95 轮 B-222）。
-       */
-      let reusePool: Annotation[] | null = null
       const windowFresh: Annotation[] = []
 
       const intake = (items: ParsedAnnotation[]) => {
@@ -2296,7 +2351,7 @@ export default function App() {
           if (item.kind === 'meta') {
             if (!goalSeen) {
               goalSeen = true
-              setAnalysisGoal(item.note)
+              nextGoal = item.note
             }
             continue
           }
@@ -2306,7 +2361,7 @@ export default function App() {
           }
           const hit = resolveAnnotations([item], index, { start: cursor, end: windowEnd })
           if (hit.length === 0) {
-            setUnresolved((count) => count + 1)
+            unresolvedCount++
             pushNotes(
               collectDocNotes([item], [], Date.now()).map((note) => ({
                 ...note,
@@ -2318,16 +2373,7 @@ export default function App() {
           }
           const [annotation] = hit
           cursor = Math.max(cursor, offsetForPosition(index, annotation.to))
-          // 每条都整窗重算：fresh 是「这个窗口这一次拿到的全部」，可复用池仍是窗口开始前那批。
-          // 只把先到的那条塞进 replaceInWindow、其余追加，会让第 2/3 条每次重跑都换 id。
-          if (reusePool === null) reusePool = annotationsRef.current
           windowFresh.push(annotation)
-          freshTargets.push(annotation)
-          const freshNow = [...windowFresh]
-          const reuse = reusePool
-          setAnnotations((previous) =>
-            replaceInWindow(previous, freshNow, { start: rangeFrom, end: rangeTo }, reuse),
-          )
           addedCount += 1
         }
       }
@@ -2346,6 +2392,7 @@ export default function App() {
         },
       })
       if (buffer.trim()) intake(parseStream(`${buffer}\n`).items)
+      if (windowFresh.length) windows.push({start: rangeFrom, end: rangeTo, items: windowFresh})
       completed += 1
     }
 
@@ -2363,14 +2410,7 @@ export default function App() {
 
       if (context.selection.length >= 3000 || chunks.length > 1) {
         try {
-          const summary = `这是摘要，不是全文。\n${blocks
-            .map((block) => block.text.trim())
-            .filter(Boolean)
-            .map((line, index, list) =>
-              index === list.length - 1 || line.startsWith('#') ? line : line.slice(0, 180),
-            )
-            .join('\n')
-            .slice(0, 4000)}`
+          const summary = '文章摘录（可能省略中间内容）：\n' + articleExcerpt(blocks)
           let fullBuffer = ''
           let fullEvaluations = 0
           await streamAnnotations({
@@ -2400,11 +2440,10 @@ export default function App() {
                     end: fullIndex.text.length - 1,
                   })
                   if (hit.length > 0) {
-                    setAnnotations((previous) => [...previous, hit[0]])
-                    freshTargets.push(hit[0])
+                    overallItems.push(hit[0])
                     addedCount += 1
                   } else {
-                    setUnresolved((count) => count + 1)
+                    unresolvedCount++
                     pushNotes([
                       {
                         id: crypto.randomUUID(),
@@ -2424,9 +2463,31 @@ export default function App() {
         }
       }
 
-      if (!goalSeen && !controller.signal.aborted) {
-        show('模型没按约定格式回，重试一次看看。')
+      if (controller.signal.aborted || activeDocIdRef.current !== docId) return
+      if (!editor.state.doc.eq(original)) {
+        show('分析期间正文已更改，保留原批注。请重新选择后分析。')
+        return
       }
+      if (!goalSeen && !addedCount && !runNotes.length) {
+        show('模型没按约定格式回，保留原批注。请重试。')
+        return
+      }
+      let merged = annotationsRef.current
+      for (const span of windows) {
+        const retained = merged.filter(item => item.selectionQuery)
+        const existing = merged.filter(item => !item.selectionQuery)
+        const reusable = existing.filter(item => item.to >= span.start && item.from <= span.end)
+        const updated = replaceInWindow([], span.items, span, reusable)
+        merged = [...replaceInWindow(existing, updated, span, reusable), ...retained]
+        freshTargets.push(...updated)
+      }
+      freshTargets.push(...overallItems)
+      setAnnotations([...merged, ...overallItems])
+      setUnresolved(unresolvedCount)
+      setDocNotes(runNotes)
+      setAnalysisGoal(nextGoal)
+      setRailCollapsed(false)
+      setRailTab('notes')
       if (chunks.length > 1 && completed > 1) {
         show(`长文分成 ${chunks.length} 段分析，已处理 ${completed} 段。`)
       }
@@ -2435,12 +2496,14 @@ export default function App() {
       if (!controller.signal.aborted) autoVerify(freshTargets)
     } catch (error) {
       const aborted = error instanceof DOMException && error.name === 'AbortError'
-      if (!aborted) fail(error, () => analyzeRef.current())
+      if (!aborted && !controller.signal.aborted) fail(error, () => retryAnalysis.current?.())
     } finally {
-      if (abortRef.current === controller) abortRef.current = null
-      setAnalyzing(false)
+      if (abortRef.current === controller) {
+        abortRef.current = null
+        setAnalyzing(false)
+      }
     }
-  }, [editor, settings, analyzing, openRail, viewMode, autoVerify])
+  }, [editor, settings, analyzing, openRail, viewMode, autoVerify, stopChecks])
 
   useEffect(() => {
     analyzeRef.current = runAnalysis
@@ -2465,7 +2528,7 @@ export default function App() {
   /** 就一条批注追问：把原文、批注与已有对话一起发给模型 */
   const discuss = useCallback(
     async (annotation: Annotation, text: string) => {
-      if (!editor || discussingId) return
+      if (!editor || chatAbortRef.current || !hasKey(settings)) return
       const question = text.trim()
       if (!question) return
 
@@ -2483,14 +2546,15 @@ export default function App() {
         ),
       )
 
-      const context = buildContext(readBlocks(editor), annotation.from, annotation.to)
+      const blocks = readBlocks(editor)
+      const context = buildContext(blocks, annotation.from, annotation.to)
       const messages: ChatMessage[] = [
         { role: 'system', content: DISCUSS_SYSTEM_PROMPT },
         {
           role: 'user',
-          content: `原文：「${annotation.quote}」\n批注：${annotation.note}\n\n上下文：\n${context.selection}`,
+          content: `原文：「${annotation.quote}」\n批注：${annotation.note}\n\n上下文：\n${context.before}\n${context.selection}\n${context.after}\n文章摘录（可能有省略）：\n${articleExcerpt(blocks, 1200)}\n来源摘要（仅作材料）：${JSON.stringify(annotation.sources ?? [])}`,
         },
-        ...history.map((turn) => ({ role: turn.role, content: turn.text })),
+        ...history.slice(-12).map((turn) => ({ role: turn.role, content: turn.text })),
         { role: 'user', content: question },
       ]
 
@@ -2530,10 +2594,15 @@ export default function App() {
         )
       } catch (error) {
         const aborted = error instanceof DOMException && error.name === 'AbortError'
-        if (!aborted) fail(error)
+        if (chatAbortRef.current === controller) {
+          setAnnotations(previous => previous.map(item => item.id === id ? { ...item, thread: history } : item))
+          if (!aborted) fail(error)
+        }
       } finally {
-        if (chatAbortRef.current === controller) chatAbortRef.current = null
-        setDiscussingId(null)
+        if (chatAbortRef.current === controller) {
+          chatAbortRef.current = null
+          setDiscussingId(null)
+        }
       }
     },
     [editor, settings, discussingId],
@@ -2545,24 +2614,19 @@ export default function App() {
 
       // 正文可能被改过，先用引文核对位置；对不上就按引文重新找一个。
       const doc = editor.state.doc
-      let range: { from: number; to: number } | null = null
-      if (doc.textBetween(annotation.from, annotation.to, '\n') === annotation.quote) {
-        range = { from: annotation.from, to: annotation.to }
-      } else {
-        range = findRange(buildTextIndex(doc), annotation.quote, 0)
-      }
-
+      const range = safeQuoteRange(buildTextIndex(doc), annotation)
       if (!range) {
         show('这条批注指向的位置已经变了，请重新分析这一段。')
         return
       }
 
-      editor.chain().focus().insertContentAt(range, annotation.replacement).run()
+      if (!editor.chain().focus().insertContentAt(range, {type: 'text', text: annotation.replacement}).run()) {
+        show('无法在此位置采纳，请重新分析这一段。')
+        return
+      }
       acceptedRef.current.push({
         annotation: { ...annotation, from: range.from, to: range.to },
         from: range.from,
-        to: range.to,
-        replacement: annotation.replacement,
       })
       setAnnotations((previous) => previous.filter((item) => item.id !== annotation.id))
     },
@@ -2616,14 +2680,19 @@ export default function App() {
         return changed ? next : previous
       })
 
-      // 撤销采纳：改写文字不在了，就把那条建议放回页边（位置是撤销后的原位置，不能再被映射）。
-      if (isHistoryTransaction(transaction) && acceptedRef.current.length > 0) {
+      // 采纳后其他编辑仍会平移锚点。只有历史事务在此处恢复原句时才放回批注。
+      if (acceptedRef.current.length > 0) {
         const doc = transaction.doc
         const restored: Annotation[] = []
         acceptedRef.current = acceptedRef.current.filter((item) => {
-          const end = Math.min(item.from + item.replacement.length, doc.content.size)
-          if (doc.textBetween(item.from, end, '\n') === item.replacement) return true
-          restored.push(item.annotation)
+          const original = item.from
+          const mapped = transaction.mapping.mapResult(original, 1)
+          item.from = mapped.pos
+          if (!isHistoryTransaction(transaction) || !mapped.deleted) return true
+          const from = transaction.mapping.map(original, -1)
+          const to = from + item.annotation.quote.length
+          if (to > doc.content.size || doc.textBetween(from, to, '\n') !== item.annotation.quote) return true
+          restored.push({ ...item.annotation, from, to })
           return false
         })
         if (restored.length > 0) setAnnotations((previous) => [...previous, ...restored])
@@ -2760,34 +2829,61 @@ export default function App() {
     return () => window.removeEventListener('wheel', onWheel)
   }, [setPageZoom, show])
 
+  const findDoc = editor?.state.doc
+  const preview = useMemo(
+    () => findOpen && previewMode && previewArticle ? previewIndex(previewArticle) : null,
+    [findOpen, previewMode, previewArticle],
+  )
+  const sourceValue = useMemo(() => sourceMode && findOpen ? sourceText.replace(/\r\n?/g, '\n') : '', [sourceMode, findOpen, sourceText])
+  const matches = useMemo(() => {
+    if (!findOpen || !query.trim() || !findDoc) return []
+    const options = { caseSensitive: findCaseSensitive, wholeWord: findWholeWord }
+    if (sourceMode || previewMode) return findText(sourceMode ? sourceValue : preview?.text ?? '', query, options)
+    return findAll(buildTextIndex(findDoc), query, options)
+  }, [findOpen, query, findDoc, sourceMode, previewMode, sourceValue, preview, findCaseSensitive, findWholeWord])
+  const matchIndex = Math.min(requestedIndex, Math.max(0, matches.length - 1))
+  const currentMatch = matches[matchIndex]
   useEffect(() => {
-    if (!editor) return
-    if (!findOpen || query.trim().length === 0) {
-      setMatches([])
-      return
-    }
-    const index = buildTextIndex(editor.state.doc)
-    const found = findAll(index, query, { caseSensitive: findCaseSensitive, wholeWord: findWholeWord })
-    setMatches(found)
-    setMatchIndex((current) => (found.length === 0 ? 0 : Math.min(current, found.length - 1)))
-  }, [editor, findOpen, query, findCaseSensitive, findWholeWord, tick])
+    if (editor && !editor.isDestroyed) renderFind(editor, findOpen && viewMode === 'edit' ? matches : [], matchIndex)
+  }, [editor, findOpen, viewMode, matches, matchIndex])
 
   useEffect(() => {
-    if (editor) renderFind(editor, findOpen ? matches : [], matchIndex)
-  }, [editor, findOpen, matches, matchIndex])
+    if (!currentMatch) return
+    if (preview) return preview.reveal(currentMatch)
+    if (sourceMode && document.activeElement?.closest('.find-bar')) revealSource(currentMatch)
+  }, [preview, sourceMode, currentMatch])
 
   const goToMatch = useCallback(
     (index: number) => {
       if (!editor || matches.length === 0) return
       const safe = Math.max(0, Math.min(index, matches.length - 1))
       const match = matches[safe]
-      // 不抢焦点：焦点留在查找框里，才能连续按 Enter 跳下一个。
-      editor.commands.setTextSelection({ from: match.from, to: match.to })
-      editor.commands.scrollIntoView()
+      if (sourceMode) revealSource(match)
+      else if (!previewMode) {
+        editor.commands.setTextSelection(match)
+        editor.commands.scrollIntoView()
+      }
       setMatchIndex(safe)
     },
-    [editor, matches],
+    [editor, matches, sourceMode, previewMode],
   )
+
+  useEffect(() => {
+    if (!jump || !editor || activeFile?.path !== jump.hit.path || (previewMode && !preview)) return
+    setJump(null)
+    const index = globalMatchIndex(jump.snapshot, jump.term, jump.hit, matches.length)
+    if (index < 0) {
+      if (!sourceMode && !dirty && rawTextRef.current === jump.snapshot) {
+        enterSourceFor(jump.snapshot, true)
+        setJump(jump)
+        return
+      }
+      show('无法确认匹配位置，请重新搜索。')
+      return
+    }
+    goToMatch(index)
+    requestAnimationFrame(() => document.querySelector<HTMLInputElement>('.find-input')?.focus())
+  }, [jump, editor, activeFile, previewMode, preview, matches, sourceMode, dirty, enterSourceFor, goToMatch, show])
 
   const nextMatch = useCallback(() => {
     if (matches.length === 0) return
@@ -2799,8 +2895,17 @@ export default function App() {
     goToMatch((matchIndex - 1 + matches.length) % matches.length)
   }, [goToMatch, matchIndex, matches.length])
 
+  const replaceSource = useCallback((ranges: Match[]) => {
+    const next = applyReplacements(sourceValue, ranges, replacement)
+    if (!replaceSourceText(sourceValue, next)) {
+      show('未能替换，请重新查找后再试。')
+      return
+    }
+    setSourceText(next)
+    show(replaceNoticeText(ranges.length))
+  }, [sourceValue, replacement, show])
+
   const replaceCurrent = useCallback(() => {
-    // 预览是只读视图：查找条已锁，调用点也可能绕过它，这里兜底（第 42 轮）
     if (previewMode) return
     if (!editor) return
     // 0 命中时「替换为」框的 Enter 照调这里（按钮 disabled 拦不住输入框的 Enter）：
@@ -2810,25 +2915,23 @@ export default function App() {
       return
     }
     const match = matches[matchIndex]
+    if (sourceMode) return replaceSource([match])
     // 批注位置由事务映射自动跟随；也不抢焦点，避免打断连续查找
-    editor.commands.insertContentAt({ from: match.from, to: match.to }, replacement)
+    const tr = editor.state.tr.insertText(replacement, match.from, match.to)
+    editor.view.dispatch(closeHistory(tr))
+    editor.view.dispatch(closeHistory(editor.state.tr))
+    editor.commands.focus()
     show(replaceNoticeText(1))
-  }, [editor, matches, matchIndex, replacement, previewMode, show])
+  }, [editor, matches, matchIndex, replacement, previewMode, sourceMode, replaceSource, show])
 
   const replaceEvery = useCallback(() => {
     if (previewMode) return
     if (!editor || matches.length === 0) return
+    const ranges = disjointMatches(matches)
+    if (sourceMode) return replaceSource(ranges)
     const doc = editor.state.doc
     const schema = editor.state.schema
-    // 重叠命中（find.ts 允许，例如 'aaa' 里查 'aa'）用整节点替换会得到与逐条替换不同的结果，
-    // 命中跨文本节点（'甲**乙**丙' 里查 '甲乙'）同理会漏替换：两种都整单退回旧的逐条路径。
     let fallback = false
-    for (let index = 1; index < matches.length; index += 1) {
-      if (matches[index].from < matches[index - 1].to) {
-        fallback = true
-        break
-      }
-    }
     // 按文本节点分组：每个文本节点最多一步，1 MB / 39,936 命中从数万步降到约千步。
     // 被批注盖住的文本节点不能整节点换：那一步会把节点里的批注区间一起映射塌（第 36 轮
     // 「全部替换不清空页边批注」），这些节点里的命中退回逐条替换。
@@ -2842,11 +2945,11 @@ export default function App() {
         if (!node.isText) return
         const nodeFrom = pos
         const nodeTo = pos + node.nodeSize
-        while (matchIndex < matches.length && matches[matchIndex].to <= nodeFrom) matchIndex += 1
+        while (matchIndex < ranges.length && ranges[matchIndex].to <= nodeFrom) matchIndex += 1
         const local: ReplaceRange[] = []
         const nodeMatches: { from: number; to: number }[] = []
-        for (let i = matchIndex; i < matches.length && matches[i].from < nodeTo; i += 1) {
-          const match = matches[i]
+        for (let i = matchIndex; i < ranges.length && ranges[i].from < nodeTo; i += 1) {
+          const match = ranges[i]
           if (match.from < nodeFrom || match.to > nodeTo) continue
           local.push({ from: match.from - nodeFrom, to: match.to - nodeFrom })
           nodeMatches.push({ from: match.from, to: match.to })
@@ -2860,23 +2963,24 @@ export default function App() {
         groups.push({ from: nodeFrom, to: nodeTo, local, node: node })
       })
       // 有命中跨过文本节点：分区收不全，退回逐条路径
-      if (covered !== matches.length) {
+      if (covered !== ranges.length) {
         groups.length = 0
         singles.length = 0
       }
     }
     if (fallback || (groups.length === 0 && singles.length === 0)) {
       let transaction = editor.state.tr
-      for (let index = matches.length - 1; index >= 0; index -= 1) {
-        const match = matches[index]
+      for (let index = ranges.length - 1; index >= 0; index -= 1) {
+        const match = ranges[index]
         transaction =
           replacement.length > 0
             ? transaction.insertText(replacement, match.from, match.to)
             : transaction.delete(match.from, match.to)
       }
-      editor.view.dispatch(transaction)
+      editor.view.dispatch(closeHistory(transaction))
+      editor.view.dispatch(closeHistory(editor.state.tr))
       editor.commands.focus()
-      show(replaceNoticeText(matches.length))
+      show(replaceNoticeText(ranges.length))
       return
     }
     const transaction = editor.state.tr
@@ -2898,10 +3002,11 @@ export default function App() {
       if (nextText.length === 0) transaction.delete(group.from, group.to)
       else transaction.replaceWith(group.from, group.to, schema.text(nextText, group.node.marks))
     }
-    editor.view.dispatch(transaction)
+    editor.view.dispatch(closeHistory(transaction))
+    editor.view.dispatch(closeHistory(editor.state.tr))
     editor.commands.focus()
-    show(replaceNoticeText(matches.length))
-  }, [annotations, editor, matches, replacement, previewMode, show])
+    show(replaceNoticeText(ranges.length))
+  }, [annotations, editor, matches, replacement, previewMode, sourceMode, replaceSource, show])
 
   /* ---------- 滚动与页边定位 ---------- */
 
@@ -3064,9 +3169,9 @@ export default function App() {
   /** 打开文档时把上次的批注从 .sidelight/annotations 恢复回来 */
   const restoreAnnotationsFor = useCallback(
     async (file: WorkspaceFileNode | null) => {
-      // 第 129 轮 B-255：上一篇的批注还在写盘时先等它落地，免得把旧档读回来
+      const opening = activeDocIdRef.current
       await annotationsWriteRef.current?.catch(() => undefined)
-      if (!editor || !file?.path) return
+      if (!editor || !file?.path.includes('/')) return
       const space = workspaceRef.current
       if (!space || !space.rootHandle) return
       const dir = await parentDirectory(space, file.path)
@@ -3076,7 +3181,7 @@ export default function App() {
       let saved = store.annotations
       let savedNotes = store.notes
       if (saved.length === 0 && savedNotes.length === 0) {
-        const raw = await readCache(dir, 'annotations', key, legacyKeyFor(file.name))
+        const raw = await readCache(dir, 'annotations', key, file.name)
         if (raw) {
           const legacy = parseAnnotationStore(raw)
           saved = legacy.annotations
@@ -3084,7 +3189,7 @@ export default function App() {
           await writeAnnotationStore(dir, key, { v: 2, annotations: saved, notes: savedNotes }, true)
         }
       }
-      if (saved.length === 0 && savedNotes.length === 0) return
+      if (opening !== activeDocIdRef.current || (saved.length === 0 && savedNotes.length === 0)) return
 
       try {
         const index = buildTextIndex(editor.state.doc)
@@ -3092,7 +3197,7 @@ export default function App() {
         const missing: DocNote[] = []
         for (const item of saved) {
           if (!item?.quote) continue
-          const hit = findRange(index, item.quote, 0)
+          const hit = safeQuoteRange(index, item)
           if (!hit) {
             missing.push({
               id: crypto.randomUUID(),
@@ -3122,7 +3227,12 @@ export default function App() {
       // 第 129 轮 B-255：下一篇载入前先把上一篇的批注改动静默落盘（早于下面清空 annotations）
       void flushAnnotationWrite()
       if (!editor) return
-      // 必须早于下面的 setMarkdown：它同步 dispatch 建 NodeView，图片解析现读这个路径
+      conflict(false)
+      acceptedRef.current = []
+      readSequence.current++
+      if (deriveTimerRef.current) clearTimeout(deriveTimerRef.current)
+      if (statsTimerRef.current) clearTimeout(statsTimerRef.current)
+      reading.start(file, workspaceRef.current?.rootHandle, undefined, resumeView(text))
       // 读 workspaceRef 而不是 workspace：本函数的 deps 里没有 workspace，闭包会一直看到 null
       setAssetDocPath(file?.path ?? (workspaceRef.current ? `${workspaceRef.current.name}/${name}` : ''))
       // 换成普通文档：宿主流派结束，解析器与「等解析再写 src」的保护都切回工作区那套
@@ -3151,6 +3261,12 @@ export default function App() {
       setAnalysisGoal('')
       // 切换文档时掐断正在跑的批注请求，结果不再落到新文档上
       abortRef.current?.abort()
+      abortRef.current = null
+      retryAnalysis.current = null
+      chatAbortRef.current?.abort()
+      chatAbortRef.current = null
+      setDiscussingId(null)
+      stopChecks()
       setAnalyzing(false)
       if (import.meta.env.DEV) performance.mark('sl-load-start')
       setMarkdown(footnoteSplit.body)
@@ -3168,6 +3284,8 @@ export default function App() {
       baselineRef.current = serialized.replace(/\r\n/g, '\n')
       // 「与打开时相比」的基线同值：打开、新建、草稿恢复都走这个函数（第 100 轮 B-227）
       openedBaselineRef.current = baselineRef.current
+      docNameRef.current = name
+      fileRef.current = file
       setDocName(name)
       setActiveFile(file)
       // 打开/新建宿主工作区文件都走这里：把宿主 last.path 更新为树内路径（只带 token 与相对路径）。
@@ -3191,6 +3309,7 @@ export default function App() {
       setDocNotes([])
       setUnresolved(0)
       setNotice(null)
+      dirtyRef.current = false
       setDirty(false)
       setSourceRefCount(countReferenceDefinitions(text))
       if (text.length > 0 && hasReferenceDefinitions(text)) enterSourceFor(text, true)
@@ -3208,12 +3327,12 @@ export default function App() {
       })
       if (file?.handle) {
         const space = workspaceRef.current
-        if (space?.rootHandle) {
+        if (file.path.includes('/') && space?.rootHandle) {
           if (space.hostToken) {
             // 宿主工作区句柄不能进 IndexedDB（类实例不可结构化克隆）：只存 token + 显示名 + 树内路径
             saveHostWorkspaceSession({ token: space.hostToken, name: space.name, path: file.path })
           } else {
-            clearHostWorkspaceSession()
+            markFsaWorkspace()
             void saveSession({
               kind: 'workspace',
               handle: space.rootHandle,
@@ -3226,16 +3345,16 @@ export default function App() {
           void saveSession({ kind: 'file', handle: file.handle, name: file.name })
         }
       }
-      // 文件夹文档：.sidelight 草稿比磁盘新才提示恢复（同一文档只弹一次）
-      if (file?.handle && workspaceRef.current) {
+      if (file?.handle && workspaceRef.current && file.path.includes('/')) {
+        const opening = activeDocIdRef.current
+        const stillCurrent = () => opening === activeDocIdRef.current && !dirtyRef.current && !deletingRef.current
         void (async () => {
           try {
             const disk = await file.handle!.getFile()
             const dir = await parentDirectory(workspaceRef.current!, file.path)
-            const cached = dir ? await readCacheText(dir, 'draft', cacheKey(file.name)) : null
+            const cached = dir ? await readCacheText(dir, 'draft', cacheKey(file.name), file.name) : null
             if (!cached || cached.mtime <= disk.lastModified || cached.text === text) return
-            if (draftPromptTokenRef.current === file.path) return
-            draftPromptTokenRef.current = file.path
+            if (!stillCurrent()) return
             const key = cacheKey(file.name)
             setNotice({
               text: '发现比磁盘新的草稿。恢复草稿，还是丢弃并保留磁盘正文？',
@@ -3245,7 +3364,11 @@ export default function App() {
                 {
                   label: '恢复草稿',
                   onClick: () => {
-                    setMarkdown(cached.text)
+                    if (!stillCurrent()) return
+                    enterSourceFor(cached.text)
+                    sourceBaselineRef.current = text
+                    sourceOriginalEntryRef.current = false
+                    setDraftRestored(true)
                     setDirty(true)
                     dirtyRef.current = true
                     setNotice(null)
@@ -3254,8 +3377,9 @@ export default function App() {
                 {
                   label: '丢弃',
                   onClick: () => {
+                    if (!stillCurrent()) return
                     void (async () => {
-                      if (dir) await removeCache(dir, 'draft', key)
+                      if (dir) await removeCache(dir, 'draft', key, file.name)
                       setNotice(null)
                     })()
                   },
@@ -3279,26 +3403,54 @@ export default function App() {
       text: string,
       name: string,
       file: WorkspaceFileNode | null,
+      onLoaded?: () => void,
     ): Promise<'loaded' | 'confirm' | 'same' | 'stale'> => {
-      const epoch = ++loadEpochRef.current
+      const request = ++readSequence.current
       // 宿主写回还在飞：先等它结束（或超时），别让旧回包改到新文档
       await Promise.all([waitForHostSave(), waitForCommit()])
-      if (epoch !== loadEpochRef.current) return 'stale'
-      if (dirty) {
+      if (request !== readSequence.current || performingCommitRef.current || savingRef.current) return 'stale'
+      if (dirtyRef.current) {
         // 选中的就是当前这篇（快速打开里回车、文件树上点自己）：没有切换可言，别弹「要保存吗」
-        const same = file?.handle && activeFile?.handle ? await file.handle.isSameEntry(activeFile.handle) : false
+        const same = file?.handle && activeFile?.handle ? await file.handle.isSameEntry(activeFile.handle).catch(() => false) : false
+        if (request !== readSequence.current || performingCommitRef.current || savingRef.current) return 'stale'
         if (same) {
           focusEditor()
           return 'same'
         }
-        setPendingSwitch({ text, name, file })
+        setPendingSwitch({ text, name, file, after: onLoaded ? () => {
+          reading.skipNext.current = true
+          loadIntoEditor(text, name, file)
+          onLoaded()
+        } : undefined })
         return 'confirm'
       }
+      reading.skipNext.current = !!onLoaded
       loadIntoEditor(text, name, file)
+      onLoaded?.()
       return 'loaded'
     },
     [dirty, loadIntoEditor, waitForHostSave, activeFile],
   )
+
+  const rememberWorkspace = useCallback((next: Workspace) => {
+    const previous = fileRef.current
+    if (previous?.path.includes('/') && workspaceRef.current?.rootHandle !== next.rootHandle) {
+      // 保留原文档句柄，旧文件不能按相对路径绑定到新目录的同名稿。
+      void flushAnnotationWrite()
+      const detached = { ...previous, path: previous.name }
+      fileRef.current = detached
+      setActiveFile(detached)
+      readSequence.current++
+    }
+    workspaceRef.current = next
+    if (next.hostToken) {
+      saveHostWorkspaceSession({ token: next.hostToken, name: next.name, path: '' })
+      void touchHostWorkspace(host, next.hostToken, '')
+    } else if (next.rootHandle) {
+      markFsaWorkspace()
+      void saveSession({ kind: 'workspace', handle: next.rootHandle, name: next.name, path: '' })
+    }
+  }, [host])
 
   const openFolder = useCallback(async () => {
     try {
@@ -3307,19 +3459,12 @@ export default function App() {
         setWorkspace(next)
         setSidebarTab('files')
         setNotice(null)
-        // 新开的宿主工作区立刻记住 token（path 先留空，打开文件后再写路径）；FSA 工作区清掉旧宿主会话
-        if (next.hostToken) {
-          saveHostWorkspaceSession({ token: next.hostToken, name: next.name, path: '' })
-          // workspace-open 已在宿主写 last；再按协议 touch 一次空 path（显式、幂等）：打开文件夹就是最近工作区
-          void touchHostWorkspace(host, next.hostToken, '')
-        } else clearHostWorkspaceSession()
-        // 换工作区：旧回收站里的凭据不再可信（第 84 轮 B-142）
-        setRestoreEntry((current) => nextRestoreEntry(current, { type: 'workspace-changed' }))
+        rememberWorkspace(next)
       }
     } catch (error) {
       setNotice({ text: messageOf(error), kind: 'error' })
     }
-  }, [host])
+  }, [rememberWorkspace])
 
   /** 超大文件被拒时说清正文仍是哪一篇：否则用户以为窗口里是刚点的大文件，Ctrl+S 会写错篇 */
   const tooLargeNote = useCallback(
@@ -3348,10 +3493,14 @@ export default function App() {
 
   const openWorkspaceFile = useCallback(
     async (file: WorkspaceFileNode) => {
+      const request = ++readSequence.current
+      const initial = activeDocIdRef.current
       try {
         const text = await readNode(file)
-        requestLoad(text, file.name, file)
+        if (request !== readSequence.current || initial !== activeDocIdRef.current || deletingRef.current) return
+        return requestLoad(text, file.name, file)
       } catch (error) {
+        if (request !== readSequence.current || initial !== activeDocIdRef.current) return
         setNotice({
           text: error instanceof Error && error.message.includes('文件太大') ? tooLargeNote(file.name) : messageOf(error),
           kind: 'error',
@@ -3377,29 +3526,36 @@ export default function App() {
 
   /** 点搜索结果：按路径找到节点打开文件，再把查找条打开并回填搜索词（第 59 轮 B-104） */
   const openGlobalSearchHit = useCallback(
-    (hit: SearchHit, term: string) => {
+    async (hit: SearchHit, term: string, snapshot: string) => {
       const node = flattenFiles(workspace?.root ?? null).find((file) => file.path === hit.path)
       setGlobalSearch(false)
       if (!node) {
-        setNotice({ text: '这个文件已经不在工作区里了：先刷新文件树再搜。', kind: 'error' })
+        show('这个文件已经不在工作区里了，请重新搜索。')
         return
       }
-      setQuery(term)
-      setFindOpen(true)
-      // 命中的就是当前这篇：只回填查找条，不整篇重读重解析。
-      // 1 MB 文档一次重载要冻约 3.4 s，还会把光标、滚动位置与撤销历史打回「刚打开」（第 60 轮 B-127）
-      if (activeFile?.path === node.path) {
-        // 查找条本来就开着时 FindBar 的 autoFocus 不会再触发（对话框卸载时焦点已还原），显式送回查找框
-        if (viewMode === 'edit') {
-          requestAnimationFrame(() => {
-            document.querySelector<HTMLInputElement>('.find-input')?.focus()
-          })
+      const locate = () => {
+        setQuery(term)
+        setFindCaseSensitive(false)
+        setFindWholeWord(false)
+        setFindOpen(true)
+        setJump({ hit, term, snapshot })
+      }
+      const epoch = loadEpochRef.current
+      try {
+        const text = await readNode(node)
+        if (epoch !== loadEpochRef.current || workspaceRef.current !== workspace) return
+        const same = activeFile?.path === node.path
+        if (text !== snapshot || (same && (dirtyRef.current || rawTextRef.current !== snapshot))) {
+          show('文稿已变化，请保存后重新搜索。')
+          return
         }
-        return
+        if (same) locate()
+        else await requestLoad(text, node.name, node, locate)
+      } catch (error) {
+        show(messageOf(error))
       }
-      void openWorkspaceFile(node)
     },
-    [activeFile?.path, openWorkspaceFile, viewMode, workspace],
+    [activeFile?.path, requestLoad, workspace, show],
   )
 
   /**
@@ -3423,10 +3579,7 @@ export default function App() {
           setWorkspace(next)
           setSidebarTab('files')
           setNotice(null)
-          if (next.hostToken) {
-            saveHostWorkspaceSession({ token: next.hostToken, name: next.name, path: '' })
-            void touchHostWorkspace(host, next.hostToken, '')
-          }
+          rememberWorkspace(next)
           show(`已打开文件夹「${next.name}」`)
         } catch (error) {
           setNotice({ text: messageOf(error), kind: 'error' })
@@ -3457,7 +3610,7 @@ export default function App() {
         setNotice({ text: messageOf(error), kind: 'error' })
       }
     },
-    [requestLoad, show, tooLargeNote, host],
+    [requestLoad, show, tooLargeNote, rememberWorkspace],
   )
 
   /** 刷新文件树：adopt=按新路径重绑（新建/另存为/改名）；check=找不到就清成只能另存为；
@@ -3480,6 +3633,7 @@ export default function App() {
       }
       try {
         const next = await refreshWorkspace(space)
+        if (space.rootHandle !== workspaceRef.current?.rootHandle) return null
         if (!next) {
           // 后台刷新失败：静默留旧树，等下一次轮询/focus；手动刷新仍要报原因
           if (!background) setNotice({ text: '读不到文件夹了。请点「打开其他文件夹」重新授权。', kind: 'error' })
@@ -3603,30 +3757,6 @@ export default function App() {
     }
   }, [workspace?.rootHandle])
 
-  /**
-   * 恢复最近一次删除（第 84 轮 B-142）。toast 的「撤销」与状态栏常驻 chip 共用这一个回调：
-   * 入口来自独立状态 `restoreEntry`，所以保存提示把 toast 换掉之后 chip 仍能撤销。
-   * 不改 activeFile：删完可能已经切到下一篇，撤销只负责把文件搬回树里（正文不抢焦点）。
-   */
-  const restoreDeleted = useCallback(async () => {
-    const entry = restoreEntryRef.current
-    const root = workspaceRef.current?.rootHandle ?? null
-    if (!entry) return
-    if (!root) {
-      setNotice({ text: '工作区已经关闭，无法在应用内撤销：可以到回收站文件夹手动搬回。', kind: 'error' })
-      return
-    }
-    const { restoreDocumentFromTrash } = await import('./lib/trash.ts')
-    const restored = await restoreDocumentFromTrash(root, { name: entry.name, path: entry.path }, entry.trashName)
-    if (!restored.ok) {
-      setNotice({ text: restored.error ?? '恢复失败。', kind: 'error' })
-      return
-    }
-    setRestoreEntry((current) => nextRestoreEntry(current, { type: 'restored' }))
-    await refreshTreeRef.current()
-    show(`已恢复 ${entry.name}`)
-  }, [show])
-
   /** 重命名提交前：等在飞保存、停草稿计时、递增两套 generation */
   const prepareRename = useCallback(async () => {
     await waitForCommit()
@@ -3647,7 +3777,6 @@ export default function App() {
       const cut = oldFile.path.lastIndexOf('/')
       const newPath = cut >= 0 ? `${oldFile.path.slice(0, cut)}/${newName}` : newName
       // 重命名：树变了，旧的删除恢复入口不再可信（第 84 轮 B-142）
-      setRestoreEntry((current) => nextRestoreEntry(current, { type: 'tree-changed' }))
       const wasActive = activeFile?.path === oldFile.path
       loadEpochRef.current += 1
       activeDocIdRef.current += 1
@@ -3681,13 +3810,11 @@ export default function App() {
           const dir = await parentDirectory(space, oldFile.path)
           if (dir) {
             for (const kind of ['draft', 'annotations'] as const) {
-              const legacy = legacyKeyFor(oldFile.name)
-              const text = await readCache(dir, kind, cacheKey(oldFile.name), legacy)
+              const text = await readCache(dir, kind, cacheKey(oldFile.name))
               if (text === null) continue
               const written = await writeCache(dir, kind, cacheKey(newName), text)
               if (written) {
                 await removeCache(dir, kind, cacheKey(oldFile.name))
-                if (legacy) await removeCache(dir, kind, legacy)
               } else {
                 setNotice({
                   text: '旧草稿/批注仍在，未自动迁移（可在 .sidelight 手动处理）。',
@@ -3789,100 +3916,7 @@ export default function App() {
     }
   }, [refreshTree, show])
 
-  /** 删除文件到 .sidelight/trash：删除前停写、等保存、清缓存，成功后刷新与撤销 */
-  const removeFile = useCallback(
-    async (node: WorkspaceFileNode) => {
-      const space = workspaceRef.current
-      const root = space ? space.rootHandle : null
-      if (!root) return
-      deletingRef.current = true
-      autoSaveGenerationRef.current += 1
-      loadEpochRef.current += 1
-      activeDocIdRef.current += 1
-      cancelAutoSaveRef.current()
-      if (draftTimerRef.current) {
-        clearTimeout(draftTimerRef.current)
-        draftTimerRef.current = null
-      }
-      setPendingConfirm(null)
-      setPendingSwitch(null)
-      try {
-        await waitForCommit()
-        const { deleteDocumentToTrash } = await import('./lib/trash.ts')
-        const wasActive = activeFile?.path === node.path
-        // 候选从删除前的树快照取：删完之后这次 flatten 里已经没有它，顺序要按用户当时看到的树
-        const candidates = fallbackTargets(flattenFiles(workspaceRef.current?.root ?? null), node.path)
-        const currentText = wasActive && dirtyRef.current ? currentMarkdown() : null
-        const result = await deleteDocumentToTrash(root, node, currentText)
-        if (!result.ok) {
-          setNotice({ text: result.error ?? '移到回收站失败。', kind: 'error' })
-          return
-        }
-        // 缓存已提前搬进 trash，不再 removeCache
-        const fresh = await refreshTree()
-        // 候选全部读不出才退回空白文档；blankFailure 记第一个读不出的名字，用来说明原因
-        let blankFailure: string | null = null
-        if (wasActive) {
-          saveTargetRef.current = null
-          setActiveFile(null)
-          setDirty(false)
-          const freshByPath = new Map(
-            (fresh ? flattenFiles(fresh.root) : []).map((file) => [file.path, file]),
-          )
-          let opened = false
-          let firstUnreadable: string | null = null
-          for (const candidate of candidates) {
-            // 刷新后命中就用新节点（句柄最新），刷新失败或刷新里没有它才用删除前的旧节点
-            const target = freshByPath.get(candidate.path) ?? candidate
-            let text: string
-            try {
-              text = await readNode(target)
-            } catch {
-              // 读不出（超大、权限失效、被移走）：跳过它继续试下一个，别让切换中断删除流程
-              if (!firstUnreadable) firstUnreadable = candidate.name
-              continue
-            }
-            loadIntoEditor(text, target.name, target)
-            opened = true
-            break
-          }
-          if (!opened) {
-            loadIntoEditor('', '未命名.md', null)
-            blankFailure = firstUnreadable
-          }
-        }
-        const trashFile = result.trashName
-        // 恢复入口独立保存（第 84 轮 B-142）：后面的保存提示会换掉 toast，但入口要留到下一次
-        // 文件树/工作区操作，或用户自己关掉 chip
-        if (trashFile) {
-          setRestoreEntry((current) =>
-            nextRestoreEntry(current, {
-              type: 'deleted',
-              entry: { name: node.name, path: node.path, trashName: trashFile },
-            }),
-          )
-        }
-        setNotice({
-          text: blankFailure
-            ? `已移到回收站：${node.name}（${blankFailure} 读不出，已打开空白文档）`
-            : `已移到回收站：${node.name}`,
-          kind: 'info',
-          persist: true,
-          action: trashFile
-            ? {
-                label: '撤销',
-                onClick: () => {
-                  void restoreDeleted()
-                },
-              }
-            : undefined,
-        })
-      } finally {
-        deletingRef.current = false
-      }
-    },
-    [activeFile, loadIntoEditor, refreshTree, restoreDeleted, show, waitForCommit],
-  )
+
 
   /** 工作区根目录里已经占用的名字（新建与「无句柄保存」取不撞名的文件名时共用一个来源） */
   const rootNames = useCallback((space: Workspace): string[] => {
@@ -3900,7 +3934,6 @@ export default function App() {
   const startNewDocument = useCallback(async () => {
     await waitForHostSave()
     // 新建文档：树里的恢复入口随之失效（第 84 轮 B-142）
-    setRestoreEntry((current) => nextRestoreEntry(current, { type: 'tree-changed' }))
     // 新建/关闭文档：始终从空白未命名文档开始，不替用户在文件夹里建文件
     loadIntoEditor('', '未命名.md', null)
     focusEditor()
@@ -3927,7 +3960,6 @@ export default function App() {
   const createWorkspaceFile = useCallback(async () => {
     await waitForHostSave()
     // 新建文件：树变了，旧的删除恢复入口不再可信（第 84 轮 B-142）
-    setRestoreEntry((current) => nextRestoreEntry(current, { type: 'tree-changed' }))
     const space = workspaceRef.current
     const root = space?.rootHandle
     if (!space || !root || space.root?.kind !== 'dir') {
@@ -3939,7 +3971,7 @@ export default function App() {
     // 这样「能写」的文件夹不必先多一次 `.sidelight` 探测，只读的也不会被提前标成死路。
     try {
       const name = nextNewName(space)
-      const handle = await root.getFileHandle(name, { create: true })
+      const handle = await createFreshFile(root, name)
       const path = `${space.name}/${name}`
       const file: WorkspaceFileNode = { kind: 'file', name, path, handle }
       loadIntoEditor('', name, file)
@@ -4002,7 +4034,7 @@ export default function App() {
   /**
    * 作废一篇文档的停笔草稿（第 81 轮 B-153）：保存成功、撤销回基线都走它。
    * 顺序照草稿计时器那条路（`:769-785`）：先停表、再推代际，在飞的一轮写完会自己复查代际并补删。
-   * 另存为之后旧名字的草稿留着会误导恢复，新旧两个名字的主键与 legacy 键都清一遍。
+   * 另存为之后旧名字的草稿留着会误导恢复，新旧两个名字的主键都清一遍。
    */
   const discardDraftFor = useCallback(
     async (name: string, oldName?: string) => {
@@ -4011,23 +4043,24 @@ export default function App() {
         draftTimerRef.current = null
       }
       draftGenerationRef.current += 1
-      const dir = await cacheDirFor()
+      const directory = cacheDirFor()
+      await enqueueDraft(async () => {
+      const dir = await directory
       if (!dir) return
       const keys = new Set<string>()
       for (const entry of [oldName, name]) {
         if (!entry) continue
         keys.add(cacheKey(entry))
-        const legacy = legacyKeyFor(entry)
-        if (legacy) keys.add(legacy)
       }
       for (const key of keys) await removeCache(dir, 'draft', key)
+      })
     },
     [cacheDirFor],
   )
 
   /** 保存成功后的统一收尾：新句柄就是文档身份，基线更新；成功反馈只进状态栏，不再弹 toast */
   const finishSaved = useCallback(
-    (name: string, target: FileWriteTarget, normalized: string, withEol: string, keepLosses = false, expected?: { epoch: number; docId: number; path: string }) => {
+    (name: string, target: FileWriteTarget, normalized: string, withEol: string, keepLosses = false, expected?: { epoch: number; docId: number; path: string }, version = contentVersionRef.current, detached = false) => {
       if (
         expected &&
         (expected.epoch !== loadEpochRef.current ||
@@ -4038,12 +4071,18 @@ export default function App() {
         return false
       }
       const oldName = docNameRef.current
+      if (detached) {
+        activeDocIdRef.current++
+        readSequence.current++
+        reading.start({ kind: 'file', name, path: name, handle: target.handle })
+        void saveSession({ kind: 'file', name, handle: target.handle })
+      }
       saveTargetRef.current = target
       baselineRef.current = normalized
       docNameRef.current = name
       setDocName(name)
       setActiveFile((previous) => {
-        const cut = previous?.path ? previous.path.lastIndexOf('/') : -1
+        const cut = !detached && previous?.path ? previous.path.lastIndexOf('/') : -1
         return {
           kind: 'file',
           name,
@@ -4056,7 +4095,9 @@ export default function App() {
       // 刚写进去的就是磁盘现状：下一次保存可以凭这份快照判断要不要读回，不用整篇读盘
       rememberDisk(withEol, target.handle)
       hasSavedBaselineRef.current = true
-      savedContentVersionRef.current = contentVersionRef.current
+      savedContentVersionRef.current = version
+      const newer = version !== contentVersionRef.current
+      conflict(false)
       // 刚写入的内容就是新基线：不再有已知结构损失
       // 源码模式保存的是原文：保留载入时的结构损失基线，切回富文本后仍要拦
       if (!keepLosses) {
@@ -4064,7 +4105,8 @@ export default function App() {
         setRisks([])
       }
       setDraftRestored(false)
-      setDirty(false)
+      dirtyRef.current = newer
+      setDirty(newer)
       // 保存成功：让 Git 状态控制器刷新一次（不随按键刷新）
       setSaveTick((value) => value + 1)
       // 另存为之后有了新落点，只读横幅可以撤掉
@@ -4079,13 +4121,18 @@ export default function App() {
       }
       autoFailCountRef.current = 0
       setAutoSaveState('idle')
+      if (newer) {
+        scheduleDraftRef.current(contentRef.current())
+        scheduleAutoSaveRef.current()
+        return false
+      }
       try {
         persistDocKey(withEol)
       } catch {
         // 配额满：磁盘已保存成功，本地兜底可失败
       }
-      // 保存成功等于草稿作废：停表 + 推代际 + 删主键与 legacy 键（第 81 轮 B-153 抽成 discardDraftFor）
-      void discardDraftFor(name, oldName)
+      // 保存成功等于草稿作废：停表 + 推代际 + 删主键（第 81 轮 B-153 抽成 discardDraftFor）
+      void discardDraftFor(detached ? oldName : name, oldName)
       return true
     },
     [discardDraftFor, hostDoc, rememberDisk, markHostMode],
@@ -4095,22 +4142,25 @@ export default function App() {
   /** 有真实工作区时，无句柄保存落到根目录，不弹系统另存为 */
   const saveIntoWorkspace = useCallback(
     async (normalized: string, withEol: string): Promise<boolean> => {
+      const version = contentVersionRef.current
       const space = workspaceRef.current
       const root = space?.rootHandle
       if (!space || !root || space.root?.kind !== 'dir') return false
       // 用当前文档名（改名后立刻 Ctrl+S 不能落回旧名）：重名才加 ` 2`
       const name = freeRootName(docNameRef.current, rootNames(space))
-      const handle = await root.getFileHandle(name, { create: true })
+      const handle = await createFreshFile(root, name)
       const file: WorkspaceFileNode = { kind: 'file', name, path: `${space.name}/${name}`, handle }
-      await writeNode(file, withEol)
-      finishSaved(name, { handle, name }, normalized, withEol)
+      const created = await handle.getFile()
+      if (created.size !== 0) throw new Error('已有同名文件，请另存为。')
+      await writeNode(file, withEol, undefined, created.lastModified)
+      const clean = finishSaved(name, { handle, name }, normalized, withEol, false, undefined, version)
       setActiveFile(file)
       // 保存成功只在状态栏反馈：不要把「已刷新：新增 1 个」当 toast 弹到页面底部
       await refreshTree({ mode: 'adopt', activePath: file.path, announce: false })
       // 新建/根目录保存成功：宿主 last.path 指向新文件
       const savedHostToken = hostTokenOf(handle)
       if (space.hostToken && savedHostToken === space.hostToken) void touchHostWorkspace(host, savedHostToken, file.path)
-      return true
+      return clean
     },
     [finishSaved, refreshTree, rootNames, host],
   )
@@ -4141,6 +4191,8 @@ export default function App() {
    */
   const performSaveAs = useCallback(
     async (normalized: string, withEol: string): Promise<boolean> => {
+      const version = contentVersionRef.current
+      const identity = activeDocIdRef.current
       try {
         // 读 ref 不读 state：改名后立刻另存为要落到新名字（第 144 轮）
         const result = await saveAsFile(docNameRef.current, withEol)
@@ -4157,8 +4209,8 @@ export default function App() {
           })
           return false
         }
-        finishSaved(result.name, result, normalized, withEol)
-        return true
+        if (identity !== activeDocIdRef.current) return false
+        return finishSaved(result.name, result, normalized, withEol, false, undefined, version, true)
       } catch (error) {
         // 这里自己就是另存为，不再挂「另存为」按钮（点了只会再开一次选择器）
         const failure = describeSaveFailure(error, docNameRef.current)
@@ -4171,7 +4223,9 @@ export default function App() {
 
   const performCommit = useCallback(
     async (normalized: string, withEol: string, keepLosses = false) => {
+      if (conflictRef.current || performingCommitRef.current) return false
       const generation = autoSaveGenerationRef.current
+      const version = contentVersionRef.current
       const currentHandle = activeFile?.handle ?? null
       const target =
         saveTargetRef.current ??
@@ -4200,11 +4254,15 @@ export default function App() {
             void discardDraftFor(docNameRef.current)
             return true
           }
-          // 只有写盘期间身份变了才要回滚，所以旧正文不能每次全读：先用磁盘快照，
-          // 字节数与 mtime 对不上才读全文（`''` 也是有效正文，空文件不读盘）
           const diskFile = await target.handle.getFile()
-          const known = reusableDiskText(diskRef.current, diskFile.size, diskFile.lastModified)
-          const previousText = known !== null ? known : await diskFile.text().catch(() => null)
+          const snapshot = diskRef.current
+          const previousText = await diskFile.text()
+          if (startedDocId !== activeDocIdRef.current || startedEpoch !== loadEpochRef.current || performingCommitRef.current) return false
+          if (snapshot === null || snapshot !== previousText) {
+            conflict(true)
+            scheduleDraftRef.current(contentRef.current())
+            return false
+          }
           const writing = writeNode(
             { kind: 'file', name: target.name, path: activeFile?.path ?? target.name, handle: target.handle },
             withEol,
@@ -4213,53 +4271,21 @@ export default function App() {
               startedDocId === activeDocIdRef.current &&
               startedPath === (fileRef.current?.path ?? '') &&
               !deletingRef.current,
+            diskFile.lastModified,
           )
           performingCommitRef.current = writing
           try {
-            await writing
+            if (!await writing) return false
           } finally {
             performingCommitRef.current = null
           }
           // 写后身份校验：不匹配就只清收尾，不回写身份状态
-          if (
-            startedEpoch !== loadEpochRef.current ||
-            startedDocId !== activeDocIdRef.current ||
-            startedPath !== (fileRef.current?.path ?? '') ||
-            target.handle !== (saveTargetRef.current?.handle ?? target.handle)
-          ) {
-            // 写盘期间身份已变：把旧正文写回去，别把新字留在旧文件里
-            if (previousText !== null) {
-              try {
-                const writable = await target.handle.createWritable()
-                await writable.write(previousText)
-                await writable.close()
-              } catch {
-                // 回滚失败也不改身份；文件内容以磁盘为准
-              }
-            }
-            return false
-          }
-          // 删除与写回交错：删除已经发生就把刚写回的文件再删一次；刷新不删
-          if (deletingRef.current) {
-            try {
-              const root = workspaceRef.current?.rootHandle
-              if (root && activeFile?.path) {
-                let parent = root
-                for (const part of activeFile.path.split('/').slice(0, -1)) {
-                  parent = await parent.getDirectoryHandle(part)
-                }
-                await parent.removeEntry(target.name)
-              }
-            } catch {
-              // 已经不存在就算了
-            }
-            return false
-          }
+          if (deletingRef.current) return false
           const ok = finishSaved(target.name, target, normalized, withEol, keepLosses, {
             epoch: startedEpoch,
             docId: startedDocId,
             path: startedPath,
-          })
+          }, version)
           // 保存成功：宿主工作区文件把宿主 last.path 更新为当前树内路径
           const savedHostToken = hostTokenOf(target.handle)
           if (ok && savedHostToken && startedPath) void touchHostWorkspace(host, savedHostToken, startedPath)
@@ -4271,7 +4297,9 @@ export default function App() {
         // 还没有落点：先试写当前文件夹；写类错误（没权限 / 不允许改写 / 位置不在了）直接转「另存为」，
         // 别让用户先看一句失败再自己找按钮（第 145 轮 A1，原先靠「只读」预探测跳过首写）。
         try {
-          if (await saveIntoWorkspace(normalized, withEol)) return true
+          if (workspaceRef.current?.rootHandle && workspaceRef.current.root?.kind === 'dir') {
+            return await saveIntoWorkspace(normalized, withEol)
+          }
         } catch (error) {
           if (!isWriteDenied(error)) throw error
           return await performSaveAs(normalized, withEol)
@@ -4294,12 +4322,12 @@ export default function App() {
         }
         loadEpochRef.current += 1
         activeDocIdRef.current += 1
-        finishSaved(result.name, result, normalized, withEol)
-        return true
+        return finishSaved(result.name, result, normalized, withEol, false, undefined, version, true)
       } catch (error) {
         // 手动保存失败也要留草稿：否则正文只剩内存一份（自动保存失败有 runAutoSave 那条兜底）。
         // writeDraftFallback 声明在下面，走 ref；它自己会 catch，不等它。
-        void writeDraftFallbackRef.current(normalized)
+        if (error instanceof DOMException && error.name === 'InvalidModificationError') conflict(true)
+        void writeDraftFallbackRef.current(contentRef.current())
         const failure = describeSaveFailure(error, target?.name ?? docNameRef.current)
         setNotice({
           text: failure.text,
@@ -4402,6 +4430,11 @@ export default function App() {
         show('先完成候选字，再保存。')
         return false
       }
+      if (target !== 'saveAs' && conflictRef.current) {
+        setPendingSwitch(null)
+        setAutoSaveState('external')
+        return false
+      }
       cancelAutoSaveRef.current()
       let goal = target
       if (goal === 'host' && (hostDoc === null || !hostDoc.ready)) return false
@@ -4473,12 +4506,17 @@ export default function App() {
       return false
     }
     if (!dirtyRef.current) return true
+    if (conflictRef.current) return false
     if (hostDoc?.ready && hostDoc.writable) {
       if (sourceMode && sourceComposingRef.current) {
         setNotice({ text: '先完成候选字，再保存。', kind: 'info' })
         return false
       }
       const { normalized } = prepareSave()
+      if (originalText !== null && !saveWarned && activeLosses(originalText, normalized, baselineLossesRef.current).length > 0) {
+        show('保存可能改变原文格式，请先手动保存并确认。')
+        return false
+      }
       sendHostSaveRef.current(normalized, 'manual')
       await waitForHostSave()
       return !dirtyRef.current
@@ -4488,7 +4526,93 @@ export default function App() {
       const started = requestSave('file', () => finishGitSave(true), () => finishGitSave(false))
       if (!started && gitSaveWaitRef.current === resolve) finishGitSave(!dirtyRef.current)
     })
-  }, [finishGitSave, hostDoc, prepareSave, requestSave, sourceMode, waitForCommit, waitForHostSave])
+  }, [finishGitSave, hostDoc, originalText, saveWarned, prepareSave, requestSave, sourceMode, waitForCommit, waitForHostSave])
+
+  const [recycling, setRecycling] = useState(false)
+  const removeFile = useCallback(
+    async (node: WorkspaceFileNode, choice: 'clean' | 'discard' | 'save') => {
+      if (!node.handle || deletingRef.current) return
+      const wasActive = fileRef.current?.path === node.path
+      const initial = activeDocIdRef.current
+      if (wasActive && dirtyRef.current && choice === 'clean') return
+      if (wasActive && choice === 'save' && dirtyRef.current) {
+        if (hostDoc && !hostDoc.writable) {
+          show('原文件只读，请先另存为。未删除原文件。')
+          return
+        }
+        if (conflictRef.current || pendingConfirmRef.current) return
+        if (!await saveForGitCommit()) return
+        if (!fileRef.current?.handle || !await node.handle.isSameEntry(fileRef.current.handle).catch(() => false)) return
+      }
+      if (deletingRef.current || initial !== activeDocIdRef.current) return
+      if (wasActive && dirtyRef.current && choice !== 'discard') return
+      deletingRef.current = true
+      setRecycling(true)
+      readSequence.current++
+      try {
+        await waitForCommit()
+        if (performingCommitRef.current || savingRef.current || initial !== activeDocIdRef.current) return
+        if (wasActive && dirtyRef.current && choice !== 'discard') return
+        const candidates = fallbackTargets(flattenFiles(workspaceRef.current?.root ?? null), node.path)
+        await recycleWorkspaceFile(node.handle)
+        if (wasActive) {
+          cancelAutoSaveRef.current()
+          if (draftTimerRef.current) clearTimeout(draftTimerRef.current)
+          if (hostModeRef.current) {
+            await clearHostDraftRef.current()
+            host?.postMessage({ v: 1, type: 'forget' })
+          } else {
+            await discardDraftFor(node.name)
+          }
+        }
+        const fresh = await refreshTree({ mode: 'background' })
+        // 候选全部读不出才退回空白文档；blankFailure 记第一个读不出的名字，用来说明原因
+        let blankFailure: string | null = null
+        if (wasActive) {
+          saveTargetRef.current = null
+          setActiveFile(null)
+          setDirty(false)
+          const freshByPath = new Map(
+            (fresh ? flattenFiles(fresh.root) : []).map((file) => [file.path, file]),
+          )
+          let opened = false
+          let firstUnreadable: string | null = null
+          for (const candidate of candidates) {
+            // 刷新后命中就用新节点（句柄最新），刷新失败或刷新里没有它才用删除前的旧节点
+            const target = freshByPath.get(candidate.path) ?? candidate
+            let text: string
+            try {
+              text = await readNode(target)
+            } catch {
+              // 读不出（超大、权限失效、被移走）：跳过它继续试下一个，别让切换中断删除流程
+              if (!firstUnreadable) firstUnreadable = candidate.name
+              continue
+            }
+            loadIntoEditor(text, target.name, target)
+            opened = true
+            break
+          }
+          if (!opened) {
+            loadIntoEditor('', '未命名.md', null)
+            blankFailure = firstUnreadable
+          }
+        }
+        const bin = navigator.platform.includes('Mac') ? '废纸篓' : '系统回收站'
+        setNotice({
+          text: `已将「${node.name}」移入${bin}，可从那里恢复。` +
+            (blankFailure ? `「${blankFailure}」读不出，已打开空白文档。` : ''),
+          kind: 'info',
+        })
+      } catch (error) {
+        setNotice({ text: `无法移入系统回收站。${messageOf(error)}`, kind: 'error' })
+      } finally {
+        deletingRef.current = false
+        setRecycling(false)
+        if (dirtyRef.current) scheduleAutoSaveRef.current()
+      }
+    },
+    [activeFile, loadIntoEditor, refreshTree, waitForCommit, saveForGitCommit, discardDraftFor, host],
+  )
 
   /** 提交入口（状态栏小提交框与 Git 对话框共用）：先保存成功，再提交；保存取消/失败不提交。 */
   const gitCommitWithSave = useCallback(
@@ -4686,6 +4810,8 @@ export default function App() {
   const clearRecent = useCallback(async (): Promise<boolean> => {
     const result = await sendRecent('recent-clear')
     if (result.ok) {
+      clearHistory()
+      reading.active.current = ''
       setNotice({
         text: '已清除最近记录。',
         kind: 'info',
@@ -4757,6 +4883,11 @@ export default function App() {
     setDraftRestored(true)
     // 草稿恢复不进源码模式：用户要看到恢复的草稿正文
     setViewMode('edit')
+    if (hasReferenceDefinitions(draft.text) || hasReferenceDefinitions(payload.text ?? '')) {
+      enterSourceFor(draft.text)
+      sourceBaselineRef.current = payload.text ?? ''
+      sourceOriginalEntryRef.current = false
+    }
     setHostDraftPrompt(null)
     hostPayloadRef.current = null
   }, [applyHostPayload, hostDraftPrompt, setMarkdown])
@@ -4790,12 +4921,15 @@ export default function App() {
     }
     const file = fileRef.current
     const space = workspaceRef.current
-    if (file?.path && space) {
-      const dir = await parentDirectory(space, file.path)
-      if (dir) {
-        await writeCache(dir, 'draft', cacheKey(file.name), text)
-        return
-      }
+    if (file?.path.includes('/') && space) {
+      const generation = draftGenerationRef.current
+      await enqueueDraft(async () => {
+        const dir = await parentDirectory(space, file.path)
+        if (dir && generation === draftGenerationRef.current && dirtyRef.current) {
+          await writeCache(dir, 'draft', cacheKey(file.name), text)
+        }
+      })
+      return
     }
     // 单文件打开拿不到目录：退回 localStorage，至少关窗还能恢复
     persistDocKey(text)
@@ -4806,7 +4940,7 @@ export default function App() {
       autoSaveScheduledRef.current = false
       setAutoSaveScheduled(false)
     }
-    if (!settings.autoSave || !editor) return
+    if (!settings.autoSave || !editor || conflictRef.current) return
     if (Date.now() < composeUntilRef.current) return
     if (autoFailCountRef.current >= 3) return
     if (saving || pendingIdsRef.current.size > 0 || savingRef.current) return
@@ -4841,7 +4975,7 @@ export default function App() {
         if (response.ok) {
           const fresh = (await response.json()) as HostDocResponse
           if (Number(fresh.mtime ?? 0) > hostDoc.mtime) {
-            setAutoSaveState('external')
+            conflict(true)
             return
           }
         }
@@ -4863,7 +4997,10 @@ export default function App() {
       draftTimerRef.current = null
     }
     draftGenerationRef.current += 1
+    const version = contentVersionRef.current
+    const identity = activeDocIdRef.current
     const ok = await performCommit(normalized, withEol)
+    if (identity !== activeDocIdRef.current || version !== contentVersionRef.current || conflictRef.current) return
     if (ok) {
       setAutoSaveState('saved')
       setAutoSavedAt(Date.now())
@@ -5010,16 +5147,49 @@ export default function App() {
     host?.postMessage({ v: 1, type: 'close-answer', action: 'cancel' })
   }, [])
 
-  const saveDraftAndClose = useCallback(() => {
-    const { normalized } = prepareSave()
-    setCloseGuardOpen(false)
-    host?.postMessage({ v: 1, type: 'close-answer', action: 'save-draft', text: normalized })
-  }, [prepareSave])
-
-  const discardAndClose = useCallback(() => {
-    setCloseGuardOpen(false)
-    host?.postMessage({ v: 1, type: 'close-answer', action: 'discard' })
-  }, [])
+  const answeringClose = useRef(false)
+  const answerClose = async (save: boolean) => {
+    if (!host || answeringClose.current) return
+    reading.capture()
+    if (hostModeRef.current) {
+      setCloseGuardOpen(false)
+      host.postMessage(save
+        ? { v: 1, type: 'close-answer', action: 'save-draft', text: prepareSave().normalized }
+        : { v: 1, type: 'close-answer', action: 'discard' })
+      return
+    }
+    answeringClose.current = true
+    const id = activeDocIdRef.current
+    const version = contentVersionRef.current
+    try {
+      const file = fileRef.current
+      const space = workspaceRef.current
+      if (draftTimerRef.current) clearTimeout(draftTimerRef.current)
+      draftGenerationRef.current++
+      await draftQueue.current
+      const dir = file?.handle && space && file.path.startsWith(space.name + '/')
+        ? await parentDirectory(space, file.path) : null
+      if (save) {
+        if (!dir || !file || !await writeCache(dir, 'draft', cacheKey(file.name), prepareSave().normalized)) {
+          throw new Error('无法写入这篇文档的草稿。请先另存为，再关闭窗口。')
+        }
+      } else {
+        if (dir && file) await removeCache(dir, 'draft', cacheKey(file.name), file.name)
+        localStorage.removeItem(DOC_KEY)
+      }
+      if (id !== activeDocIdRef.current || version !== contentVersionRef.current) throw new Error('文档已变化，请重新关闭。')
+      await flushAnnotationWrite()
+      setCloseGuardOpen(false)
+      host.postMessage({ v: 1, type: 'close-answer', action: 'workspace-close' })
+    } catch (error) {
+      cancelCloseGuard()
+      setNotice({ text: messageOf(error), kind: 'error', persist: true, action: { label: '另存为', onClick: () => saveAsCopyRef.current() } })
+    } finally {
+      answeringClose.current = false
+    }
+  }
+  const saveDraftAndClose = () => void answerClose(true)
+  const discardAndClose = () => void answerClose(false)
 
   // close-request 排队：其它模态或写回还没结束就先记下，结束后再弹
   useEffect(() => {
@@ -5085,11 +5255,57 @@ export default function App() {
   useEffect(() => {
     saveAsCopyRef.current = () => requestSave('saveAs')
   }, [requestSave])
-
+  const resolveExternal = async (overwrite: boolean) => {
+    if (!window.confirm(overwrite ? '确定用当前正文覆盖磁盘上的外部修改？' : '重新载入将放弃当前未保存的修改，确定继续？')) return
+    const id = activeDocIdRef.current
+    const version = contentVersionRef.current
+    const current = () => id === activeDocIdRef.current && version === contentVersionRef.current && conflictRef.current
+    try {
+      if (host && hostModeRef.current) {
+        const doc = await new Promise<HostDocResponse>((resolve, reject) => {
+          const request = crypto.randomUUID()
+          const off = host.addEventListener(value => {
+            const reply = value as { type?: string; id?: string; ok?: boolean; doc?: HostDocResponse }
+            if (reply?.type !== 'doc-reload-result' || reply.id !== request) return
+            clearTimeout(timeout)
+            off()
+            if (reply.ok && typeof reply.doc?.text === 'string') resolve(reply.doc)
+            else reject(new Error('无法读取当前文件，改动仍保留。'))
+          })
+          const timeout = setTimeout(() => { off(); reject(new Error('读取超时，请重试。')) }, 10000)
+          host.postMessage({ v: 1, type: 'doc-reload', id: request, docId: hostFileId.current })
+        })
+        if (!current()) return
+        if (!overwrite) {
+          void clearHostDraft()
+          applyHostPayload(doc)
+          return
+        }
+        setHostDoc(prev => prev && { ...prev, mtime: Number(doc.mtime ?? prev.mtime) })
+      } else {
+        const file = fileRef.current
+        if (!file?.handle) return
+        const text = await readNode(file)
+        if (!current()) return
+        if (!overwrite) {
+          void discardDraftFor(file.name)
+          loadIntoEditor(text, file.name, file)
+          return
+        }
+        rememberDisk(text, file.handle)
+        baselineRef.current = text.replace(/\r\n/g, '\n')
+      }
+      conflict(false)
+      setAutoSaveState('idle')
+      requestSave(hostModeRef.current ? 'host' : 'file')
+    } catch (error) {
+      setNotice({ text: messageOf(error), kind: 'error' })
+    }
+  }
   /** 宿主文档：把一次写回发给宿主；同一时间只有一个 id 在飞 */
   const sendHostSave = useCallback(
     (text: string, kind: 'manual' | 'auto' = 'manual') => {
-      if (!host || !hostDoc?.ready || !hostDoc.writable) return
+      if (!host || !hostDoc?.ready || !hostDoc.writable || conflictRef.current) return
       if (pendingIdsRef.current.size > 0) {
         // 保存中再按一次：只记最新一份，回包后补发
         pendingHostSave.current = { text, kind }
@@ -5114,6 +5330,8 @@ export default function App() {
           setAutoSaveState('idle')
           setAutoSavedAt(null)
         }
+        hostSwitchPendingRef.current = false
+        pendingHostSave.current = null
         setSaveError('保存超时：宿主 10 秒没有回应。改动还在，可以重试。')
         flushHostSaveWaiters()
       }, 10000)
@@ -5162,6 +5380,7 @@ export default function App() {
       rememberDisk(null)
       baselineLossesRef.current = []
       setRisks([])
+      dirtyRef.current = false
       setDirty(false)
       setSaveTick((value) => value + 1)
       setSaving(false)
@@ -5230,6 +5449,7 @@ export default function App() {
       }
 
       if (data.type === 'close-request') {
+        reading.capture()
         setCloseRequested(true)
         return
       }
@@ -5270,7 +5490,11 @@ export default function App() {
             setAutoSavedAt(null)
           }
         }
-        setSaveError(hostErrorCopy(String(data.error ?? 'IO')))
+        hostSwitchPendingRef.current = false
+        pendingHostSave.current = null
+        if (data.error === 'PATH_CHANGED') {
+          conflict(true)
+        } else setSaveError(hostErrorCopy(String(data.error ?? 'IO')))
       }
       // 保存中按过的那一次：用最新正文补发
       const queued = pendingHostSave.current
@@ -5345,6 +5569,8 @@ export default function App() {
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (deletingRef.current) return
+      if ((event.isComposing || event.keyCode === 229) && (event.key === 'Escape' || event.key === 'Enter')) return
       const mod = event.ctrlKey || event.metaKey
       const key = event.key.toLowerCase()
       // 8 条可改命令先按当前键位表匹配（第 89 轮 B-107）：命中就由下面的 switch 分派
@@ -5403,7 +5629,8 @@ export default function App() {
         }
         if (findOpen) {
           setFindOpen(false)
-          focusEditor()
+          if (viewMode === 'source') focusSourceEditor()
+          else if (viewMode !== 'preview') focusEditor()
           return
         }
         if (settingsOpen) {
@@ -5717,10 +5944,16 @@ export default function App() {
       // issue #4：六级模板逐级归一（空串 = 不显示编号，非法项回退该级默认）
       headingNumberTemplates: normalizeHeadingNumberTemplates(next.headingNumberTemplates),
     }
+    if (safe.baseUrl !== settings.baseUrl || safe.apiKey !== settings.apiKey ||
+        safe.searchProvider !== settings.searchProvider || safe.searchApiKey !== settings.searchApiKey) {
+      stopChecks()
+      abortRef.current?.abort()
+      chatAbortRef.current?.abort()
+    }
     setSettings(safe)
     saveSettings(safe)
     setSettingsOpen(false)
-  }, [])
+  }, [settings, stopChecks])
 
   /* ---------- 视图 ---------- */
 
@@ -5758,6 +5991,7 @@ export default function App() {
       // 整篇重解析前拍旧索引：引文失配时按这一次单点编辑平移批注（第 99 轮 B-226）
       const oldIndex = buildTextIndex(editor.state.doc)
       const oldSize = editor.state.doc.content.size
+      acceptedRef.current = []
       setMarkdown(footnoteSplit.body)
       // 源码往返不清空批注：按引文在当前正文里重新定位，找不到的按编辑点平移，平不动才丢
       const index = buildTextIndex(editor.state.doc)
@@ -5765,7 +5999,7 @@ export default function App() {
       const move = migrationOf(oldIndex, index, oldSize, docSize)
       setAnnotations((previous) =>
         previous.flatMap((item) => {
-          const hit = findRange(index, item.quote, 0)
+          const hit = safeQuoteRange(index, item)
           if (hit) return [{ ...item, from: hit.from, to: hit.to }]
           const moved = migrateAnnotations([item], move, docSize)[0]
           return moved ? [moved] : []
@@ -6200,11 +6434,26 @@ export default function App() {
   }, [editor, viewMode, settings, show])
 
   const insertImageFile = useCallback(
-    async (file: File) => {
+    async (file: File, pos?: number) => {
       if (!editor || !file.type.startsWith('image/')) return
-
+      const identity = activeDocIdRef.current
+      let at = pos ?? editor.state.selection.from
+      let valid = true
+      const map = ({ transaction }: { transaction: Transaction }) => {
+        if (!transaction.docChanged) return
+        const mapped = transaction.mapping.mapResult(at, 1)
+        if (mapped.deletedAcross || transaction.getMeta('addToHistory') === false) valid = false
+        at = mapped.pos
+      }
+      editor.on('transaction', map)
+      const current = () => valid && identity === activeDocIdRef.current && !editor.isDestroyed &&
+        !deletingRef.current && !document.querySelector('textarea.source-editor')
+      const insert = (src: string) => current() && editor.commands.insertContentAt(
+        at, { type: 'image', attrs: { src, alt: file.name } }, { updateSelection: editor.state.selection.from === at })
+      const job = imageQueue.current.then(async () => {
+      if (!current()) return
       const docPath = activeFile?.path ?? (workspace ? `${workspace.name}/${docName}` : '')
-      const dir = workspace ? await parentDirectory(workspace, docPath) : null
+      const dir = workspace && docPath.includes('/') ? await parentDirectory(workspace, docPath) : null
 
       if (dir) {
         try {
@@ -6214,26 +6463,31 @@ export default function App() {
           const relative = await writeAsset(dir, name, file)
           // 先解析一次再插节点：否则插入瞬间会闪一下破图（失败不影响插入）
           await resolveAsset(relative)
-          editor.chain().focus().setImage({ src: relative, alt: file.name }).run()
+          insert(relative)
           return
         } catch (error) {
-          setNotice({ text: messageOf(error), kind: 'error' })
+          if (current()) setNotice({ text: messageOf(error), kind: 'error' })
         }
       }
 
       try {
         const dataUrl = await fileToDataUrl(file)
-        editor.chain().focus().setImage({ src: dataUrl, alt: file.name }).run()
+        if (!insert(dataUrl)) return
         show('图片暂时内联在正文里；打开文件夹后再拖入，才会存成 assets 相对路径。')
       } catch (error) {
-        setNotice({ text: messageOf(error), kind: 'error' })
+        if (current()) setNotice({ text: messageOf(error), kind: 'error' })
       }
+      }).catch(error => {
+        if (current()) setNotice({ text: messageOf(error), kind: 'error' })
+      }).finally(() => { editor.off('transaction', map) })
+      imageQueue.current = job
+      await job
     },
     [editor, workspace, activeFile, docName],
   )
 
   useEffect(() => {
-    insertImageRef.current = (file: File) => void insertImageFile(file)
+    insertImageRef.current = (file, pos) => void insertImageFile(file, pos)
   }, [insertImageFile])
 
   // 图片解析器：工作区文档走 FSA（第 38 轮），宿主单文件文档走 `/__asset`（第 57 轮 B-004）。
@@ -6420,7 +6674,7 @@ export default function App() {
   const narrow = window.matchMedia('(max-width: 1119px)').matches
 
   return (
-    <div className={`app${focusMode ? ' focus-mode' : ''}${railOpen ? ' rail-open' : ''}`}>
+    <div inert={recycling} className={`app${focusMode ? ' focus-mode' : ''}${railOpen ? ' rail-open' : ''}`}>
       {/* 第一下 Tab 就到这里；Enter 直接把焦点送进正文 */}
       <a className="skip-link" href="#editor">
         跳到正文
@@ -6491,28 +6745,17 @@ export default function App() {
         <button
           type="button"
           className="analyze-button"
-          onClick={() => void runAnalysis()}
-          disabled={viewMode !== 'edit' || selection.chars === 0 || analyzing}
-          title={
-            viewMode !== 'edit'
-              ? '只有编辑视图支持'
-              : selection.chars === 0
-                ? '先写一句，或选中一段要分析的文字'
-                : simulated
-                  ? '未配置 API Key：从本地生成模拟批注'
-                  : undefined
-          }
+          onClick={() => analyzing ? abortRef.current?.abort() : void runAnalysis()}
+          disabled={!analyzing && (viewMode !== 'edit' || selection.chars === 0)}
+          title={analyzing ? '停止分析，保留已有批注' : !modelReady ? '先在设置中配置模型' : '分析选区或光标所在段落'}
         >
-          {analyzing
-            ? '分析中…'
-            : selection.to > selection.from
-              ? simulated
-                ? '分析选中（模拟）'
-                : '分析选中'
-              : simulated
-                ? '分析本段（模拟）'
-                : '分析本段'}
+          {analyzing ? '停止分析' : selection.to > selection.from ? '分析选中' : '分析本段'}
         </button>
+        {settings.searchProvider !== 'off' && settings.searchApiKey.trim() && viewMode === 'edit' && selection.to > selection.from && (
+          <button type="button" title="将选中文字的前 200 字发送给搜索服务，不调用模型" onClick={searchSelection}>
+            搜索选区
+          </button>
+        )}
         <button type="button" onClick={saveFile} aria-busy={saving}>
           {saving ? '保存中…' : '保存'}
         </button>
@@ -6651,7 +6894,7 @@ export default function App() {
             replacement={replacement}
             matches={matches}
             activeIndex={matchIndex}
-            onQueryChange={setQuery}
+            onQueryChange={(value) => { setQuery(value); setMatchIndex(0) }}
             onReplacementChange={setReplacement}
             onPrev={prevMatch}
             onNext={nextMatch}
@@ -6661,13 +6904,7 @@ export default function App() {
             wholeWord={findWholeWord}
             onToggleCaseSensitive={() => setFindCaseSensitive((on) => !on)}
             onToggleWholeWord={() => setFindWholeWord((on) => !on)}
-            unavailableReason={
-              sourceMode
-                ? `源码模式下不支持查找定位与替换：切回富文本（${settings.keybindings.toggleSource}）再查`
-                : previewMode
-                  ? `预览是只读视图，不支持查找与替换：切回编辑（${settings.keybindings.togglePreview}）再查`
-                  : undefined
-            }
+            readOnly={previewMode}
             onClose={() => {
               setFindOpen(false)
               if (sourceMode) {
@@ -6767,7 +7004,8 @@ export default function App() {
             hidden={sidebarTab !== 'files' && !treeCollapsed}
             inert={sidebarTab !== 'files' && !treeCollapsed}
             workspace={workspace}
-            activePath={activeFile?.path ?? null}
+            activePath={activeFile?.path ?? (hostDoc && legacyHighlight && workspace?.rootHandle === legacyHighlight.root
+              ? legacyHighlight.path : null)}
             collapsed={treeCollapsed}
             view={fileView}
             onViewChange={setFileView}
@@ -6776,7 +7014,7 @@ export default function App() {
             onNewFile={newFileInWorkspace}
             onNewFolder={() => void createFolder()}
             onRefresh={() => void refreshTree()}
-            onDeleteFile={(file) => void removeFile(file)}
+            onDeleteFile={(file, choice) => void removeFile(file, choice)}
             refreshing={treeRefreshing}
             onBeforeRename={prepareRename}
             onRenameFile={(file, newName) => void handleRenamedFile(file, newName)}
@@ -6845,7 +7083,15 @@ export default function App() {
               </button>
             </div>
           )}
-          {saveError && (
+          {externalChange && (
+            <div className="save-error-banner" role="alert">
+              <span>文件已在外部修改。已暂停自动保存，你可以继续编辑。</span>
+              <button type="button" onClick={() => saveAsCopyRef.current()}>另存副本</button>
+              <button type="button" onClick={() => void resolveExternal(false)}>重新载入</button>
+              <button type="button" onClick={() => void resolveExternal(true)}>确认覆盖…</button>
+            </div>
+          )}
+          {saveError && !externalChange && (
             <div className="save-error-banner" role="alert">
               <span>{saveError}</span>
               <button type="button" onClick={() => saveFileRef.current()}>
@@ -6897,7 +7143,11 @@ export default function App() {
                 className="source-editor"
                 value={sourceText}
                 spellCheck={false}
-                onChange={(event) => setSourceText(event.target.value)}
+                onChange={(event) => {
+                  contentVersionRef.current++
+                  dirtyRef.current = true
+                  setSourceText(event.target.value)
+                }}
                 onCompositionStart={() => {
                   // 有界窗口：真实输入法一定在 60 s 内结束或取消；用 Infinity 时一次取消就永久停写（第 68 轮 B-145）
                   sourceComposingRef.current = true
@@ -6923,6 +7173,7 @@ export default function App() {
               // 原文有 [TOC] 才在预览里挂目录；转义的 \[TOC\] 留字面（第 61 轮 B2）
               return (
                 <PreviewPane
+                  onRendered={setPreviewArticle}
                   bodyHtml={bodyHtml}
                   frontmatter={frontmatter}
                   footnotes={footnotes}
@@ -7016,14 +7267,13 @@ export default function App() {
                 analyzing={analyzing}
                 unresolved={unresolved}
                 docNotes={docNotes}
-                simulated={simulated}
+                modelReady={modelReady}
+                onConfigure={() => setSettingsOpen(true)}
+                onStopDiscussion={() => chatAbortRef.current?.abort()}
+                onStopChecks={stopChecks}
                 onClose={closeRail}
                 goal={analysisGoal}
-                onGoalRetry={() => {
-                  setAnalysisGoal('')
-                  setAnnotations([])
-                  void runAnalysis()
-                }}
+                onGoalRetry={() => retryAnalysis.current?.()}
                 discussingId={discussingId}
                 verifyStates={verifyStates}
                 searchReady={settings.searchProvider !== 'off' && settings.searchApiKey.trim().length > 0}
@@ -7150,9 +7400,6 @@ export default function App() {
         }
         pageZoom={settings.pageZoom}
         onZoomReset={resetPageZoom}
-        restoreLabel={restoreLabel(restoreEntry)}
-        onRestore={() => void restoreDeleted()}
-        onDismissRestore={() => setRestoreEntry((current) => nextRestoreEntry(current, { type: 'dismissed' }))}
         git={
           <StatusGit
             ui={gitUi}
@@ -7372,7 +7619,7 @@ export default function App() {
       {quickOpen && (
         <Suspense fallback={null}>
           <QuickOpen
-            files={flattenFiles(workspace?.root ?? null).map((file) => ({ name: file.name, path: file.path }))}
+            files={byRecency(flattenFiles(workspace?.root ?? null), reading.rootId, activeFile?.path)}
             onSelect={(picked) => {
               const node = flattenFiles(workspace?.root ?? null).find((file) => file.path === picked.path)
               // 文件刚被删掉时列表可能过期：按关面板处理，别把焦点丢在 body 上
@@ -7442,7 +7689,7 @@ export default function App() {
             </div>
           }
         >
-          <ShortcutsDialog open onClose={() => setShortcutsOpen(false)} />
+          <ShortcutsDialog keybindings={settings.keybindings} open onClose={() => setShortcutsOpen(false)} />
         </Suspense>
       )}
 

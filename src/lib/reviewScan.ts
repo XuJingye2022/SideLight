@@ -1,5 +1,5 @@
-import { readAnnotationStore, type AnnotationStore } from './annotations.ts'
-import { cacheKey } from './cache.ts'
+import { parseAnnotationStore, type AnnotationStore } from './annotations.ts'
+import { cacheKey, readCache } from './cache.ts'
 import {
   compareRows,
   countOpenAnnotations,
@@ -39,7 +39,7 @@ function directoryKey(path: string): string {
  * 只有 `notes`（全文总评 / 未定位批注）的档、或全部 resolved / wont-fix 的档都不入列。
  * open 只算 `reviewStatusOf === 'open'` 的条目（旧档按内部 status 迁移），其余三档只进 total。
  *
- * 纯读：`readAnnotationStore` 不传 create，也不写任何文件；坏档、目录缺失、
+ * 纯读：`readCache` 不传 create，也不写任何文件；坏档、目录缺失、
  * `parentDirectory` 拿不到（工作区根句柄为空）或抛错都跳过该文件，绝不抛。
  *
  * 两个硬上限：`maxFiles` 管「扫多少个文件」（防止几千篇的工作区每次都全扫），
@@ -76,7 +76,7 @@ export async function collectReviewFiles(
 
     let store: AnnotationStore
     try {
-      store = await readAnnotationStore(dir, cacheKey(file.name))
+      store = parseAnnotationStore(await readCache(dir, 'annotations', cacheKey(file.name), file.name))
     } catch {
       continue
     }

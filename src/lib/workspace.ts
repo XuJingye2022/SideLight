@@ -1,5 +1,5 @@
 import { getHostTransport } from './hostBridge.ts'
-import { hostDirectoryHandle, hostTokenOf, openHostWorkspace } from './hostWorkspace.ts'
+import { createWorkspaceWriter, hostDirectoryHandle, hostTokenOf, openHostWorkspace } from './hostWorkspace.ts'
 
 export type WorkspaceFileNode = {
   kind: 'file'
@@ -163,7 +163,7 @@ export async function parentDirectory(
   filePath: string,
 ): Promise<FileSystemDirectoryHandle | null> {
   const root = workspace.rootHandle
-  if (!root) return null
+  if (!root || !filePath.startsWith(workspace.name + '/')) return null
 
   // 末段是文件名，中间才是要逐级进入的目录
   let dir = root
@@ -326,12 +326,13 @@ export async function writeNode(
   file: WorkspaceFileNode,
   text: string,
   guard?: () => boolean,
+  expectedMtime?: number,
 ): Promise<boolean> {
   if (!file.handle) {
     throw new Error(`「${file.name}」没有磁盘句柄，无法保存。请先用「打开文件夹」打开它所在的文件夹。`)
   }
 
-  const writable = await file.handle.createWritable()
+  const writable = await createWorkspaceWriter(file.handle, expectedMtime)
   await writable.write(text)
   // 写到一半文档身份变了：abort 回滚，别把新正文留在旧文件里
   if (guard && !guard()) {

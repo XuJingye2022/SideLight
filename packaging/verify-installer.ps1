@@ -45,6 +45,32 @@ function Normalize-FullPath([string]$value) {
     try { return [IO.Path]::GetFullPath($value) } catch { return $value }
 }
 
+# 直接读 LABEL_SECURITY_INFORMATION，避免依赖 icacls 的本地化名称或控制台编码。
+function Test-LowIntegrity([string]$path) {
+    if (-not ('Sidelight.SetupIntegrity' -as [type])) {
+        Add-Type -Name SetupIntegrity -Namespace Sidelight -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("advapi32.dll", CharSet=System.Runtime.InteropServices.CharSet.Unicode, SetLastError=true)]
+public static extern bool GetFileSecurity(string path, uint flags, byte[] data, uint size, out uint needed);
+'@
+    }
+    $size = [uint32]0
+    [void][Sidelight.SetupIntegrity]::GetFileSecurity($path, 0x10, $null, 0, [ref]$size)
+    $bytes = [byte[]]::new($size)
+    if (-not [Sidelight.SetupIntegrity]::GetFileSecurity($path, 0x10, $bytes, $size, [ref]$size)) {
+        throw [ComponentModel.Win32Exception]::new([Runtime.InteropServices.Marshal]::GetLastWin32Error())
+    }
+    $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new($bytes, 0)
+    foreach ($ace in $descriptor.SystemAcl) {
+        # SYSTEM_MANDATORY_LABEL_ACE 的 SID 紧跟 4 字节 ACE_HEADER 与 4 字节 Mask。
+        if ([int]$ace.AceType -ne 0x11) { continue }
+        $label = [byte[]]::new($ace.BinaryLength)
+        $ace.GetBinaryForm($label, 0)
+        $sid = [Security.Principal.SecurityIdentifier]::new($label, 8)
+        if ($sid.Value -in 'S-1-16-4096', 'S-1-16-0') { return $true }
+    }
+    return $false
+}
+
 # 1) 强制 TEMP/TMP 到工作区：默认 %TEMP% 对子进程不可写，NSIS 会以 exit 2 失败。
 $env:TEMP = Join-Path $root '.tmp\nsis-temp'
 $env:TMP = $env:TEMP
@@ -59,7 +85,16 @@ if (-not (Test-Path $setup)) {
 # setup 的 FileVersion 前三段必须等于 package.json 的版本；不等就说明装的不是这一批的包，判 FAIL。
 # payload 对比留作提示：版本对得上但 mtime 旧仍只记 UNVERIFIED。
 $payloadExe = Join-Path $root 'host\bin\Sidelight.exe'
-$setupInfo = Get-Item $setup
+$setupInfo = Get-Item -LiteralPath $setup
+try {
+    if (Test-LowIntegrity $setupInfo.FullName) {
+        Fail '安装包带有低完整性标签（Low 或更低），可能导致安装器无法写入临时文件（Error writing temporary file）。'
+        Write-Host '请在资源管理器中把安装包复制到个人“下载”文件夹，保留原文件。把下面的路径换成副本的实际路径，预检通过后再运行副本。'
+        Write-Host ('powershell -NoProfile -ExecutionPolicy Bypass -File "{0}" -PreflightOnly -Setup "<下载文件夹的完整路径>\{1}"' -f $PSCommandPath, $setupInfo.Name)
+    }
+} catch {
+    Fail ("无法确认安装包的完整性标签，已停止安装验收。{0}" -f $_.Exception.Message)
+}
 $setupFileVersion = $setupInfo.VersionInfo.FileVersion
 Write-Host ("setup={0:N0} B  mtime={1:yyyy-MM-dd HH:mm:ss}  FileVersion={2}" -f $setupInfo.Length, $setupInfo.LastWriteTime, $setupFileVersion)
 $setupTriplet = ''
@@ -80,7 +115,7 @@ if (Test-Path $payloadExe) {
 } else {
     Unverified "host\bin\Sidelight.exe 不存在：无法判断安装包是否与载荷同批"
 }
-if ($PreflightOnly) {
+if ($PreflightOnly -or $script:failed -gt 0) {
     if ($script:failed -gt 0) {
         Write-Host ("summary: preflight FAIL（{0} FAIL / {1} UNVERIFIED）" -f $script:failed, $script:unverified)
     } else {

@@ -1,4 +1,5 @@
 import { chromium } from 'playwright-core'
+import { cacheKey, cachePath } from '../src/lib/cache.ts'
 
 const URL = process.env.SIDELIGHT_URL ?? 'http://localhost:5173'
 const CDP = process.env.SIDELIGHT_CDP ?? 'http://127.0.0.1:9222'
@@ -325,14 +326,16 @@ const commit = async (page) => {
 
 // ---------- 缓存迁移 ----------
 {
-  const { context, page } = await openPage({ 'a.md': 'A', '.sidelight/drafts/a.md': '旧草稿内容' })
+  const oldPath = cachePath('draft', cacheKey('a.md'))
+  const nextPath = cachePath('draft', cacheKey('b.md'))
+  const { context, page } = await openPage({ 'a.md': 'A', [oldPath]: '旧草稿内容' })
   const input = await openRename(page, 'a.md')
   await input.fill('b.md')
   await commit(page)
-  const cache = await page.evaluate(() => ({
-    next: window.__fs.read('.sidelight/drafts/b.md'),
-    old: window.__fs.exists('.sidelight/drafts/a.md'),
-  }))
+  const cache = await page.evaluate(({ oldPath, nextPath }) => ({
+    next: window.__fs.read(nextPath),
+    old: window.__fs.exists(oldPath),
+  }), { oldPath, nextPath })
   check('缓存迁移：新键有内容、旧键已删', cache.next === '旧草稿内容' && cache.old === false, JSON.stringify(cache))
   await context.close()
 }

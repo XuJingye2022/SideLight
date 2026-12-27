@@ -14,62 +14,19 @@ import {
 
 // ---------- cacheKey ----------
 
-test('中文名去掉扩展名', () => {
-  assert.equal(cacheKey('周记.md'), '周记')
-  assert.equal(cacheKey('关于侧灯.markdown'), '关于侧灯')
+test('缓存键与两端宿主的 UTF-8 FNV-1a 64 向量一致', () => {
+  assert.equal(cacheKey('周记.md'), '周记~fea43d6127e26868')
+  assert.equal(cacheKey('甲📝.md'), '甲~182fcaa26da94c1c')
+  assert.equal(cacheKey('屏幕 截图（2）.markdown'), '屏幕-截图-2~4cd39f347610d9d9')
+  assert.equal(cacheKey(`${'中'.repeat(50)}.md`), `${'中'.repeat(20)}~4a47ff268dd508ca`)
 })
 
-test('空格与全角括号换成 -', () => {
-  assert.equal(cacheKey('屏幕 截图（2）.png'), '屏幕-截图-2')
-})
-
-test('连续特殊字符合并成一个 -，首尾的 - 去掉', () => {
-  assert.equal(cacheKey('--封面@@@照片--.jpg'), '封面-照片')
-})
-
-test('键超过 40 字符时取前 36 位并加 4 位哈希（与宿主一致）', () => {
-  const key = cacheKey(`${'中'.repeat(50)}.md`)
-  assert.equal(key, `${'中'.repeat(36)}-c15f`)
-  assert.equal(key.length, 41)
-})
-
-test('长名键与宿主 CacheKey 逐字节一致', () => {
-  // 期望值来自 host/Program.cs 的 FNV-1a（UTF-8 字节，hash & 0xFFFF，x4）
-  assert.equal(cacheKey(`${'a'.repeat(45)}-甲.md`), `${'a'.repeat(36)}-fa3a`)
-  assert.equal(cacheKey(`${'a'.repeat(45)}-乙.md`), `${'a'.repeat(36)}-e3cb`)
-})
-
-test('长名同前缀不撞键', () => {
-  const first = cacheKey(`${'a'.repeat(45)}-甲.md`)
-  const second = cacheKey(`${'a'.repeat(45)}-乙.md`)
-  assert.notEqual(first, second)
-})
-
-test('40 字符以内与旧算法逐字节相同', () => {
-  for (const name of ['周记.md', '屏幕 截图（2）.png', 'a'.repeat(40) + '.md', '关于侧灯.markdown']) {
-    assert.equal(cacheKey(name), legacyCacheKey(name))
-  }
-})
-
-test('截断后末尾的 - 也去掉', () => {
-  const name = `${'a'.repeat(39)} @b.md`
-  assert.equal(cacheKey(name), `${'a'.repeat(36)}-8011`)
-  assert.equal(legacyCacheKey(name), 'a'.repeat(39))
-})
-
-test('没有扩展名时整名当键', () => {
-  assert.equal(cacheKey('旅行照片'), '旅行照片')
-})
-
-test('空名与全是特殊字符的名字用 untitled', () => {
-  assert.equal(cacheKey(''), 'untitled')
-  assert.equal(cacheKey('   '), 'untitled')
-  assert.equal(cacheKey('@@@.md'), 'untitled')
-})
-
-test('扩展名大小写都去掉', () => {
-  assert.equal(cacheKey('周记.MD'), '周记')
-  assert.equal(cacheKey('README.Markdown'), 'README')
+test('扩展名、大小写、标点、空格、长篇名与清洗后空名均能区分', () => {
+  const names = ['周记.md', '周记.markdown', '周记.MD', '周 记.md', '周-记.md', '周--记.md',
+    '😸.md', '😹.md', 'A.md', 'a.md', '中'.repeat(100) + '甲.md', '中'.repeat(100) + '乙.md']
+  const keys = names.map((name) => cacheKey(name).toLowerCase())
+  assert.equal(new Set(keys).size, names.length)
+  assert.ok(keys.every((key) => key.length <= 37 && key.includes('~')))
 })
 
 // ---------- cachePath ----------
@@ -150,6 +107,9 @@ function fakeDir(name = ''): FakeDir {
       }
       return fakeFileHandle(child, existing)
     },
+    async *entries() {
+      for (const [name, file] of files) yield [name, fakeFileHandle(name, file)]
+    },
     async removeEntry(child: string): Promise<void> {
       if (files.delete(child)) return
       if (dirs.delete(child)) return
@@ -226,7 +186,7 @@ test('草稿写入后能读出，文件落在 drafts 子目录', async () => {
 
   assert.equal(await writeCache(root.handle, 'draft', key, '# 周记\n\n这周读完了。'), true)
 
-  const file = root.dirs.get(CACHE_DIR)?.dirs.get('drafts')?.files.get('周记.md')
+  const file = root.dirs.get(CACHE_DIR)?.dirs.get('drafts')?.files.get(`${key}.md`)
   assert.ok(file)
   assert.equal(file.text, '# 周记\n\n这周读完了。')
   assert.equal(await readCache(root.handle, 'draft', key), '# 周记\n\n这周读完了。')
@@ -239,7 +199,7 @@ test('批注写入后能读出，文件落在 annotations 子目录且是 .json'
 
   assert.equal(await writeCache(root.handle, 'annotations', key, json), true)
 
-  const file = root.dirs.get(CACHE_DIR)?.dirs.get('annotations')?.files.get('周记.json')
+  const file = root.dirs.get(CACHE_DIR)?.dirs.get('annotations')?.files.get(`${key}.json`)
   assert.ok(file)
   assert.equal(file.text, json)
   assert.equal(await readCache(root.handle, 'annotations', key), json)
@@ -267,19 +227,39 @@ test('文件不存在时 readCache 返回 null', async () => {
   assert.equal(await readCache(root.handle, 'draft', '不存在的键'), null)
 })
 
-test('旧键存在时 readCache 回读、搬到新键并删旧键', async () => {
+test('旧缓存只有唯一候选时回读，保留原件且新键优先', async () => {
   const root = fakeDir('工作区')
-  const name = `${'a'.repeat(45)}.md`
-  const newKey = cacheKey(name)
-  const oldKey = legacyCacheKey(name)
-  assert.notEqual(newKey, oldKey)
+  const name = '第一章 初稿.md'
+  const key = cacheKey(name)
+  const old = legacyCacheKey(name)
+  root.files.set(name, { text: '磁盘' })
+  await writeCache(root.handle, 'draft', old, '旧草稿')
+  assert.equal(await readCache(root.handle, 'draft', key, name), '旧草稿')
+  root.files.set('第一章-初稿.markdown', { text: '另一篇' })
+  assert.equal(await readCache(root.handle, 'draft', key, name), null)
+  await writeCache(root.handle, 'draft', key, '本篇的新草稿')
+  assert.equal(await readCache(root.handle, 'draft', key, name), '本篇的新草稿')
+  assert.equal(await readCache(root.handle, 'draft', old), '旧草稿')
+})
 
-  assert.equal(await writeCache(root.handle, 'draft', oldKey, '旧草稿'), true)
-  assert.equal(await readCache(root.handle, 'draft', newKey, oldKey), '旧草稿')
+test('显式丢弃旧稿后不再提示，保留原件也不遮住新稿', async () => {
+  const root = fakeDir('工作区')
+  const name = '周记.md'
+  const key = cacheKey(name)
+  root.files.set(name, { text: '磁盘' })
+  await writeCache(root.handle, 'draft', '周记', '旧稿')
+  await removeCache(root.handle, 'draft', key, name)
+  assert.equal(await readCache(root.handle, 'draft', key, name), null)
+  assert.equal(await readCache(root.handle, 'draft', '周记'), '旧稿')
+  await writeCache(root.handle, 'draft', key, '新稿')
+  assert.equal(await readCache(root.handle, 'draft', key, name), '新稿')
+})
 
-  // 迁移之后旧键消失、新键可直接读
-  assert.equal(root.dirs.get(CACHE_DIR)?.dirs.get('drafts')?.files.has(`${oldKey}.md`), false)
-  assert.equal(await readCache(root.handle, 'draft', newKey), '旧草稿')
+test('仅有旧键或缺少原文件时不推断旧缓存归属', async () => {
+  const root = fakeDir('工作区')
+  await writeCache(root.handle, 'annotations', '周记', '{}')
+  assert.equal(await readCache(root.handle, 'annotations', cacheKey('周记.md'), '周记.md'), null)
+  assert.equal(await readCache(root.handle, 'annotations', cacheKey('周记.md'), '周记'), null)
 })
 
 // ---------- 失败路径 ----------
@@ -322,4 +302,16 @@ test('删不存在的文件不抛，也不创建目录', async () => {
 
 test('句柄抛错时 removeCache 不抛', async () => {
   await removeCache(deniedDir(), 'draft', '周记')
+})
+
+test('清空批注后不可再次载入旧批注，旧件仍在', async () => {
+  const root = fakeDir('工作区')
+  const name = '初稿.md'
+  const key = cacheKey(name)
+  root.files.set(name, { text: '正文' })
+  await writeCache(root.handle, 'annotations', '初稿', '[]')
+  assert.equal(await readCache(root.handle, 'annotations', key, name), '[]')
+  await removeCache(root.handle, 'annotations', key, name)
+  assert.equal(await readCache(root.handle, 'annotations', key, name), null)
+  assert.equal(await readCache(root.handle, 'annotations', '初稿'), '[]')
 })

@@ -1,8 +1,11 @@
+import { useLayoutEffect } from 'react'
+import { sourceHighlight } from '../lib/findView.ts'
 import { FIND_NOTE_ID, findBarControls } from '../lib/findBarState.ts'
 import type { Match } from '../lib/find.ts'
 
 type Props = {
   open: boolean
+  readOnly?: boolean
   query: string
   replacement: string
   matches: Match[]
@@ -25,6 +28,7 @@ type Props = {
 
 export function FindBar({
   open,
+  readOnly,
   query,
   replacement,
   matches,
@@ -42,6 +46,10 @@ export function FindBar({
   onToggleWholeWord,
   unavailableReason,
 }: Props) {
+  const active = matches[activeIndex]
+  useLayoutEffect(() => {
+    if (open && active) return sourceHighlight(active)
+  }, [open, active])
   if (!open) return null
 
   const total = matches.length
@@ -61,6 +69,7 @@ export function FindBar({
           aria-describedby={locked ? FIND_NOTE_ID : undefined}
           onChange={(event) => onQueryChange(event.target.value)}
           onKeyDown={(event) => {
+            if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
             if (event.key === 'Enter') {
               // 锁住时也要吞掉事件：按钮 disabled 拦不住 Enter
               event.preventDefault()
@@ -110,35 +119,38 @@ export function FindBar({
         </button>
       </div>
 
-      <div className="find-row">
-        <input
-          className="find-input"
-          value={replacement}
-          placeholder={locked ? '（此视图不可用）' : '替换为'}
-          readOnly={controls.inputsReadOnly}
-          aria-describedby={locked ? FIND_NOTE_ID : undefined}
-          onChange={(event) => onReplacementChange(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key === 'Enter') {
-              // 替换框的 Enter 直接调 onReplace()：只把按钮设成 disabled 拦不住它
-              event.preventDefault()
-              if (locked) return
-              onReplace()
-            }
-            if (event.key === 'Escape') {
-              event.preventDefault()
-              event.stopPropagation()
-              onClose()
-            }
-          }}
-        />
-        <button type="button" onClick={onReplace} disabled={controls.actionsDisabled}>
-          替换
-        </button>
-        <button type="button" onClick={onReplaceAll} disabled={controls.actionsDisabled}>
-          全部替换
-        </button>
-      </div>
+      {!readOnly && (
+        <div className="find-row">
+          <input
+            className="find-input"
+            value={replacement}
+            placeholder={locked ? '（此视图不可用）' : '替换为'}
+            readOnly={controls.inputsReadOnly}
+            aria-describedby={locked ? FIND_NOTE_ID : undefined}
+            onChange={(event) => onReplacementChange(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
+              if (event.key === 'Enter') {
+                // 替换框的 Enter 直接调 onReplace()：只把按钮设成 disabled 拦不住它
+                event.preventDefault()
+                if (locked) return
+                onReplace()
+              }
+              if (event.key === 'Escape') {
+                event.preventDefault()
+                event.stopPropagation()
+                onClose()
+              }
+            }}
+          />
+          <button type="button" onClick={onReplace} disabled={controls.actionsDisabled}>
+            替换
+          </button>
+          <button type="button" onClick={onReplaceAll} disabled={controls.actionsDisabled}>
+            全部替换
+          </button>
+        </div>
+      )}
 
       {locked && (
         <p className="find-note" id={FIND_NOTE_ID}>
