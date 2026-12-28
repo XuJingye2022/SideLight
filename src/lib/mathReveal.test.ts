@@ -5,17 +5,19 @@ import { Schema } from '@tiptap/pm/model'
 import { EditorState, NodeSelection, TextSelection } from '@tiptap/pm/state'
 
 import {
-  collectEqRanges,
+  collectSyntaxRevealRanges,
   collectMathRanges,
   createRangeRevealPlugin,
-  decorateEqReveal,
+  decorateSyntaxReveal,
   decorateMathReveal,
-  eqRevealKey,
-  eqTouchesTransaction,
+  syntaxRevealKey,
+  syntaxRevealTouchesTransaction,
   mathRevealKey,
   mathTouchesTransaction,
+  removeSyntaxBoundaryMark,
   revealIndexes,
   revealIndexesTouching,
+  syntaxBoundaryRemovalTarget,
 } from './mathReveal.ts'
 
 const schema = new Schema({
@@ -29,6 +31,8 @@ const schema = new Schema({
   marks: {
     eqHighlight: {},
     strong: {},
+    caretSup: {},
+    tildeSub: {},
   },
 })
 
@@ -128,6 +132,8 @@ test('非公式编辑只映射位置（不重扫）；插入公式才重扫', ()
 /* ── `==高亮==` 定界符露出（第 74 轮 B2）──────────────────────────────── */
 
 const eqMark = schema.marks.eqHighlight.create()
+const supMark = schema.marks.caretSup.create()
+const subMark = schema.marks.tildeSub.create()
 
 /** 段落「前 ==高亮== 后」：高亮区间 3..5，文字是「高亮」 */
 const eqDoc = () =>
@@ -137,15 +143,15 @@ const eqDoc = () =>
 
 const eqPlugin = () =>
   createRangeRevealPlugin({
-    key: eqRevealKey,
-    scan: collectEqRanges,
-    decorate: decorateEqReveal,
-    touches: eqTouchesTransaction,
+    key: syntaxRevealKey,
+    scan: collectSyntaxRevealRanges,
+    decorate: decorateSyntaxReveal,
+    touches: syntaxRevealTouchesTransaction,
     hit: revealIndexesTouching,
   })
 
-test('collectEqRanges：高亮 mark 的连续区间合并，没 mark 的文字不收', () => {
-  const ranges = collectEqRanges(eqDoc())
+test('collectSyntaxRevealRanges：高亮 mark 的连续区间合并，没 mark 的文字不收', () => {
+  const ranges = collectSyntaxRevealRanges(eqDoc())
   assert.equal(ranges.length, 1)
   assert.deepEqual(ranges[0], { from: 3, to: 5, type: 'eqHighlight' })
   // 中间夹了别的 mark（等价于 ==a**b**c==）也仍是一段
@@ -156,13 +162,13 @@ test('collectEqRanges：高亮 mark 的连续区间合并，没 mark 的文字�
       schema.text('c', [eqMark]),
     ]),
   ])
-  const merged = collectEqRanges(split)
+  const merged = collectSyntaxRevealRanges(split)
   assert.equal(merged.length, 1)
   assert.equal(merged[0].to - merged[0].from, 3)
 })
 
 test('revealIndexesTouching：光标贴两端也算进入，隔一个字就收回', () => {
-  const ranges = collectEqRanges(eqDoc())
+  const ranges = collectSyntaxRevealRanges(eqDoc())
   assert.deepEqual(revealIndexesTouching(ranges, 4, 4), [0]) // 区间里
   assert.deepEqual(revealIndexesTouching(ranges, 3, 3), [0]) // 起点
   assert.deepEqual(revealIndexesTouching(ranges, 5, 5), [0]) // 末端（B2 验收）
@@ -174,11 +180,11 @@ test('revealIndexesTouching：光标贴两端也算进入，隔一个字就收�
 
 test('eq 插件：光标进高亮画两枚定界符 widget（前后各一），贴末端仍露，移开归零', () => {
   let state = EditorState.create({ schema, doc: eqDoc(), plugins: [eqPlugin()] })
-  const away = eqRevealKey.getState(state)
+  const away = syntaxRevealKey.getState(state)
   assert.ok(away)
   assert.deepEqual(away.revealed, [])
   state = state.apply(state.tr.setSelection(TextSelection.create(state.doc, 3)))
-  const current = eqRevealKey.getState(state)
+  const current = syntaxRevealKey.getState(state)
   assert.ok(current)
   assert.deepEqual(current.revealed, [0])
   const found = current.set.find()
@@ -195,9 +201,9 @@ test('eq 插件：光标进高亮画两枚定界符 widget（前后各一），�
     { from: 5, to: 5, side: 1, widget: true },
   ])
   state = state.apply(state.tr.setSelection(TextSelection.create(state.doc, 5)))
-  assert.deepEqual(eqRevealKey.getState(state)?.revealed, [0])
+  assert.deepEqual(syntaxRevealKey.getState(state)?.revealed, [0])
   state = state.apply(state.tr.setSelection(TextSelection.create(state.doc, 6)))
-  const awayAgain = eqRevealKey.getState(state)
+  const awayAgain = syntaxRevealKey.getState(state)
   assert.ok(awayAgain)
   assert.deepEqual(awayAgain.revealed, [])
   assert.equal(awayAgain.set.find().length, 0)
@@ -211,12 +217,12 @@ test('`==a**b**c==`（三个文本节点同一区间）仍只画 2 枚 widget �
       schema.text('c', [eqMark]),
     ]),
   ])
-  const ranges = collectEqRanges(split)
+  const ranges = collectSyntaxRevealRanges(split)
   assert.equal(ranges.length, 1)
   assert.equal(ranges[0].to - ranges[0].from, 3)
   let state = EditorState.create({ schema, doc: split, plugins: [eqPlugin()] })
   state = state.apply(state.tr.setSelection(TextSelection.create(state.doc, 2)))
-  const current = eqRevealKey.getState(state)
+  const current = syntaxRevealKey.getState(state)
   assert.ok(current)
   assert.deepEqual(current.revealed, [0])
   const found = current.set.find()
@@ -236,20 +242,138 @@ test('`==a**b**c==`（三个文本节点同一区间）仍只画 2 枚 widget �
 test('eq 插件：区间里插字重扫并收进来，区外插字只映射（不重扫）', () => {
   let state = EditorState.create({ schema, doc: eqDoc(), plugins: [eqPlugin()] })
   state = state.apply(state.tr.setSelection(TextSelection.create(state.doc, 4)))
-  const selected = eqRevealKey.getState(state)
+  const selected = syntaxRevealKey.getState(state)
   assert.ok(selected)
   assert.equal(selected.builds, 1) // 换选区不重扫，只有 init 那一次
   // 区间里插入带 mark 的字（打字继承 mark 的等价形状）
   state = state.apply(state.tr.replaceWith(4, 4, schema.text('x', [eqMark])))
-  const grown = eqRevealKey.getState(state)
+  const grown = syntaxRevealKey.getState(state)
   assert.ok(grown)
   assert.equal(grown.builds, selected.builds + 1)
   assert.equal(grown.ranges[0].to - grown.ranges[0].from, 3)
   assert.equal(state.doc.textBetween(grown.ranges[0].from, grown.ranges[0].to), '高x亮')
   // 区外插字：不重扫，区间整体后移 1
   state = state.apply(state.tr.insertText('y', 1))
-  const shifted = eqRevealKey.getState(state)
+  const shifted = syntaxRevealKey.getState(state)
   assert.ok(shifted)
   assert.equal(shifted.builds, grown.builds)
   assert.equal(shifted.ranges[0].from, grown.ranges[0].from + 1)
+})
+
+/* ── `^上标^` / `~下标~` 与 `==` 共用露出、删除边界 ───────────────────── */
+
+const syntaxDoc = () =>
+  schema.node('doc', null, [
+    schema.node('paragraph', null, [
+      schema.text('甲'),
+      schema.text('高亮', [eqMark]),
+      schema.text('乙'),
+      schema.text('上标', [supMark]),
+      schema.text('丙'),
+      schema.text('下标', [subMark]),
+      schema.text('丁'),
+    ]),
+  ])
+
+const syntaxPlugin = () =>
+  createRangeRevealPlugin({
+    key: syntaxRevealKey,
+    scan: collectSyntaxRevealRanges,
+    decorate: decorateSyntaxReveal,
+    touches: syntaxRevealTouchesTransaction,
+    hit: revealIndexesTouching,
+  })
+
+const markedNames = (doc: ReturnType<typeof syntaxDoc>): string[] => {
+  const names = new Set<string>()
+  doc.descendants((node) => {
+    if (node.isText) for (const mark of node.marks) names.add(mark.type.name)
+    return true
+  })
+  return [...names].sort()
+}
+
+test('collectSyntaxRevealRanges：三种 mark 都收；各自区间和类型正确', () => {
+  assert.deepEqual(collectSyntaxRevealRanges(syntaxDoc()), [
+    { from: 2, to: 4, type: 'eqHighlight' },
+    { from: 5, to: 7, type: 'caretSup' },
+    { from: 8, to: 10, type: 'tildeSub' },
+  ])
+})
+
+test('三枚行内语法的定界符都由同一插件露出，贴边两枚 widget', () => {
+  let state = EditorState.create({ schema, doc: syntaxDoc(), plugins: [syntaxPlugin()] })
+  state = state.apply(state.tr.setSelection(TextSelection.create(state.doc, 6)))
+  let current = syntaxRevealKey.getState(state)
+  assert.ok(current)
+  assert.deepEqual(current.revealed, [1])
+  assert.deepEqual(
+    current.set.find().map((decoration) => ({
+      from: decoration.from,
+      to: decoration.to,
+      side: (decoration as unknown as { type: { side: number } }).type.side,
+    })),
+    [
+      { from: 5, to: 5, side: -1 },
+      { from: 7, to: 7, side: 1 },
+    ],
+  )
+  state = state.apply(state.tr.setSelection(TextSelection.create(state.doc, 8)))
+  current = syntaxRevealKey.getState(state)
+  assert.ok(current)
+  assert.deepEqual(current.revealed, [2])
+  assert.equal(current.set.find().length, 2)
+  state = state.apply(state.tr.setSelection(TextSelection.create(state.doc, 11)))
+  current = syntaxRevealKey.getState(state)
+  assert.deepEqual(current?.revealed, [])
+})
+
+test('Delete 在末端、Backspace 在开头只移除对应 mark，不删相邻字', () => {
+  const doc = eqDoc()
+  let state = EditorState.create({ schema, doc, plugins: [syntaxPlugin()] })
+  state = state.apply(state.tr.setSelection(TextSelection.create(state.doc, 5)))
+  const del = removeSyntaxBoundaryMark(state, 'Delete')
+  assert.ok(del)
+  const afterDelete = state.apply(del)
+  assert.equal(afterDelete.doc.textContent, doc.textContent, '收尾 Delete 不能删后面的字')
+  assert.deepEqual(markedNames(afterDelete.doc), [])
+  assert.equal(afterDelete.selection.from, 5, '删格式后光标留在原位')
+
+  let atStart = EditorState.create({ schema, doc, plugins: [syntaxPlugin()] })
+  atStart = atStart.apply(atStart.tr.setSelection(TextSelection.create(atStart.doc, 3)))
+  const back = removeSyntaxBoundaryMark(atStart, 'Backspace')
+  assert.ok(back)
+  const afterBackspace = atStart.apply(back)
+  assert.equal(afterBackspace.doc.textContent, doc.textContent, '开头 Backspace 不能删前面的字')
+  assert.deepEqual(markedNames(afterBackspace.doc), [])
+})
+
+test('只移除当前标记：删上标不动高亮和下标；普通位置/非空选区/错误方向不抢键', () => {
+  const doc = syntaxDoc()
+  let state = EditorState.create({ schema, doc, plugins: [syntaxPlugin()] })
+  state = state.apply(state.tr.setSelection(TextSelection.create(state.doc, 7)))
+  const tr = removeSyntaxBoundaryMark(state, 'Delete')
+  assert.ok(tr)
+  const next = state.apply(tr)
+  assert.equal(next.doc.textContent, doc.textContent)
+  assert.deepEqual(markedNames(next.doc), ['eqHighlight', 'tildeSub'])
+
+  const inside = state.apply(state.tr.setSelection(TextSelection.create(state.doc, 6)))
+  assert.equal(removeSyntaxBoundaryMark(inside, 'Delete'), null)
+  const selected = state.apply(state.tr.setSelection(TextSelection.create(state.doc, 5, 7)))
+  assert.equal(removeSyntaxBoundaryMark(selected, 'Delete'), null)
+  assert.equal(removeSyntaxBoundaryMark(state, 'Backspace'), null, '光标在末端按 Backspace 不应删格式')
+})
+
+test('同一位置有两个可删定界符时不猜：交回默认按键行为', () => {
+  const both = schema.node('doc', null, [
+    schema.node('paragraph', null, [schema.text('x', [eqMark, supMark])]),
+  ])
+  let state = EditorState.create({ schema, doc: both, plugins: [syntaxPlugin()] })
+  state = state.apply(state.tr.setSelection(TextSelection.create(state.doc, 2)))
+  const current = syntaxRevealKey.getState(state)
+  assert.ok(current)
+  assert.deepEqual(current.revealed, [0, 1])
+  assert.equal(syntaxBoundaryRemovalTarget(current.ranges, current.revealed, state.selection, 'Delete'), null)
+  assert.equal(removeSyntaxBoundaryMark(state, 'Delete'), null)
 })

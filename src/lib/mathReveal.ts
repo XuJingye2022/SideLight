@@ -1,7 +1,9 @@
 import { Extension } from '@tiptap/core'
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model'
-import { Plugin, PluginKey, type Transaction } from '@tiptap/pm/state'
+import { closeHistory } from '@tiptap/pm/history'
+import { Plugin, PluginKey, type EditorState, type Selection, type Transaction } from '@tiptap/pm/state'
 import { Decoration, DecorationSet } from '@tiptap/pm/view'
+import { INLINE_SYNTAX } from './inlineSyntax.ts'
 
 /**
  * 第 73 轮 B-156：公式 atom 选中时露出 Markdown 源码。
@@ -18,11 +20,12 @@ import { Decoration, DecorationSet } from '@tiptap/pm/view'
  * 上一个 state（同一个 DecorationSet 引用）；改文档时只有「片段里有公式 / 步的替换区间
  * 命中公式 / 新造公式」才重扫全篇，其余只做位置映射（TOC 同一套快路径，第 61 轮 B1）。
  *
- * 第 74 轮 B2 复用同一套工厂：`==高亮==` 的 mark 连续区间画两枚定界符；判定换成
- * 「相交或贴边」（光标停在高亮两端也算进入）。高亮是 mark 不是 atom，扫描要遍历文本节点
- * 并合并相邻区间。第 79 轮 B-161 把 `Decoration.inline` + 伪元素换成 2 条 `Decoration.widget`
+ * 第 74 轮 B2 复用同一套工厂：快捷行内语法（`==` / `^` / `~`）的 mark 连续区间各画两枚
+ * 定界符；判定换成「相交或贴边」（光标停在两端也算进入）。mark 不是 atom，扫描要遍历文本
+ * 节点并合并相邻区间。第 79 轮 B-161 把 `Decoration.inline` + 伪元素换成 2 条 `Decoration.widget`
  * （`sl-eq-delim`）：`==a**b**c==` 是三个文本节点，inline 装饰会逐节点包 span、伪元素跟着
- * 画 6 个 `==`；widget 与文本节点数无关，一段区间恰好两枚。
+ * 画 6 个 `==`；widget 与文本节点数无关，一段区间恰好两枚。现在 `^` / `~` 也走同一套露出，
+ * 并可在区间两端用 Backspace / Delete 删掉对应 mark。
  */
 
 /** 一段要露源码的区间（公式 atom 在文档里占 1 个位置宽） */
@@ -136,81 +139,86 @@ export function mathTouchesTransaction(transaction: Transaction, ranges: RevealR
   return false
 }
 
-/* ── `==高亮==` 的定界符露出（第 74 轮 B2）────────────────────────────── */
+/* ── 快捷行内语法 `==` / `^` / `~` 的定界符露出与边界删除 ─────────────── */
 
-const EQ_MARK = 'eqHighlight'
+const SYNTAX_DELIMITERS: ReadonlyMap<string, string> = new Map(
+  INLINE_SYNTAX.map((spec) => [spec.kind, spec.delimiter]),
+)
 
-const hasEqMark = (node: ProseMirrorNode) => node.isText && node.marks.some((mark) => mark.type.name === EQ_MARK)
+const hasSyntaxMark = (node: ProseMirrorNode, kind?: string) =>
+  node.isText &&
+  node.marks.some((mark) => (kind === undefined ? SYNTAX_DELIMITERS.has(mark.type.name) : mark.type.name === kind))
 
-/** 高亮 mark 的连续区间；相邻文本节点（`==a**b**c==` 这种夹了别的 mark）合并成一段 */
-export function collectEqRanges(doc: ProseMirrorNode): RevealRange[] {
+/** 三种快捷行内 mark 的连续区间；同一种 mark 相邻文本节点（`==a**b**c==`）合并成一段。 */
+export function collectSyntaxRevealRanges(doc: ProseMirrorNode): RevealRange[] {
   const ranges: RevealRange[] = []
-  doc.descendants((node, pos) => {
-    if (!hasEqMark(node)) return true
-    const from = pos
-    const to = pos + node.nodeSize
-    const last = ranges[ranges.length - 1]
-    if (last && last.to === from) last.to = to
-    else ranges.push({ from, to, type: EQ_MARK })
-    return true
-  })
-  return ranges
+  for (const spec of INLINE_SYNTAX) {
+    let last: RevealRange | undefined
+    doc.descendants((node, pos) => {
+      if (!hasSyntaxMark(node, spec.kind)) return true
+      const from = pos
+      const to = pos + node.nodeSize
+      if (last && last.to === from) last.to = to
+      else {
+        last = { from, to, type: spec.kind }
+        ranges.push(last)
+      }
+      return true
+    })
+  }
+  return ranges.sort((a, b) => a.from - b.from || a.to - b.to)
 }
 
-/**
- * 第 79 轮 B-161：`==高亮==` 定界符的 DOM。做装饰 widget，不是伪元素——一个区间只画两枚，
- * 与区间里夹了几个文本节点（`==a**b**c==`）无关；`user-select:none` 由 CSS 给。
- */
-function eqDelimiterDom(): HTMLElement {
+/** 第 79 轮 B-161：把定界符做成装饰 widget；一个区间两枚，与里面夹了几个文本节点无关。 */
+function syntaxDelimiterDom(delimiter: string): HTMLElement {
   const span = document.createElement('span')
   span.className = 'sl-eq-delim'
   span.setAttribute('contenteditable', 'false')
   span.setAttribute('aria-hidden', 'true')
-  span.textContent = '=='
+  span.textContent = delimiter
   return span
 }
 
 /**
- * 高亮是行内 mark：每段区间只画两枚定界符 widget。
- * `from` 一枚在文字前（`side:-1`）、`to` 一枚在文字后（`side:1`），side 只决定同位置上的
- * 排序，不偏移位置；`marks:[]` 防止 widget 继承相邻节点的粗体等样式。
- * 定界符是装饰 DOM，不进文档、不进序列化，写回仍是原文的 `==`。
+ * 每段快捷语法区间只画两枚定界符 widget：`from` 前 `side:-1`、`to` 后 `side:1`。
+ * side 只决定同位置的排序；`marks:[]` 不继承周围粗体等样式。定界符不进文档或序列化。
  */
-export function decorateEqReveal(doc: ProseMirrorNode, ranges: RevealRange[], revealed: number[]): DecorationSet {
+export function decorateSyntaxReveal(doc: ProseMirrorNode, ranges: RevealRange[], revealed: number[]): DecorationSet {
   if (revealed.length === 0) return DecorationSet.empty
   const decorations: Decoration[] = []
   for (const index of revealed) {
-    const { from, to } = ranges[index]
+    const { from, to, type } = ranges[index]
+    const delimiter = SYNTAX_DELIMITERS.get(type)
+    if (delimiter === undefined) continue
     decorations.push(
-      // key 带上位置：同一文档多处露出时互不撞键，映射后也不会复用错 DOM
-      Decoration.widget(from, eqDelimiterDom, { side: -1, marks: [], key: `sl-eq-open@${from}` }),
-      Decoration.widget(to, eqDelimiterDom, { side: 1, marks: [], key: `sl-eq-close@${to}` }),
+      // key 带上类型和位置：两种 mark 同起点/同终点时也不能撞键
+      Decoration.widget(from, () => syntaxDelimiterDom(delimiter), { side: -1, marks: [], key: `sl-syntax-open@${type}@${from}` }),
+      Decoration.widget(to, () => syntaxDelimiterDom(delimiter), { side: 1, marks: [], key: `sl-syntax-close@${type}@${to}` }),
     )
   }
   return DecorationSet.create(doc, decorations)
 }
 
-const sliceHasEq = (slice: { content: { size: number; descendants: (f: (node: ProseMirrorNode) => boolean) => void } }) => {
+const sliceHasSyntaxMark = (slice: { content: { size: number; descendants: (f: (node: ProseMirrorNode) => boolean) => void } }) => {
   if (slice.content.size === 0) return false
   let found = false
   slice.content.descendants((node) => {
-    if (hasEqMark(node)) found = true
+    if (hasSyntaxMark(node)) found = true
     return !found
   })
   return found
 }
 
 /**
- * 事务有没有可能改到高亮区间：插入片段带 `eqHighlight` mark（在区间里打字会继承 mark），
- * 或加/删 mark 的步，或替换区间命中已有区间。三种之外逐键只映射，不扫全篇。
+ * 事务有没有可能改到任一快捷行内区间：插入片段带这三种 mark、加/删其中一枚 mark，
+ * 或替换区间命中已有区间。三种之外逐键只映射，不扫全篇。
  */
-export function eqTouchesTransaction(transaction: Transaction, ranges: RevealRange[]): boolean {
+export function syntaxRevealTouchesTransaction(transaction: Transaction, ranges: RevealRange[]): boolean {
   for (const step of transaction.steps) {
     const slice = (step as { slice?: { content: { size: number; descendants: (f: (node: ProseMirrorNode) => boolean) => void } } }).slice
-    if (slice && sliceHasEq(slice)) return true
-    // AddMarkStep / RemoveMarkStep 带 mark 字段且不产生替换区间
+    if (slice && sliceHasSyntaxMark(slice)) return true
     const mark = (step as { mark?: { type: { name: string } } }).mark
-    if (mark?.type.name === EQ_MARK) return true
+    if (mark && SYNTAX_DELIMITERS.has(mark.type.name)) return true
     let hit = false
     step.getMap().forEach((oldStart, oldEnd) => {
       if (hit) return
@@ -227,19 +235,47 @@ export function eqTouchesTransaction(transaction: Transaction, ranges: RevealRan
   return false
 }
 
-export const eqRevealKey = new PluginKey<RevealState>('sidelightEqReveal')
+export const syntaxRevealKey = new PluginKey<RevealState>('sidelightInlineSyntaxReveal')
 
-/** App 挂的第二个实例：设置开着（解析出高亮 mark）且选区进/贴边时才画 `==` */
-export function eqDelimiterReveal(): Extension {
+/** 分区间的两个边界：只有当前光标贴着的区间才画定界符。 */
+export function syntaxBoundaryRemovalTarget(
+  ranges: readonly RevealRange[],
+  revealed: readonly number[],
+  selection: Selection,
+  key: 'Backspace' | 'Delete',
+): RevealRange | null {
+  if (!selection.empty) return null
+  const candidates = revealed
+    .map((index) => ranges[index])
+    .filter((range) => (key === 'Delete' ? range.to === selection.from : range.from === selection.from))
+  return candidates.length === 1 ? candidates[0] : null
+}
+
+/**
+ * Backspace 在区间开头 = 删开定界符，Delete 在区间末端 = 删收定界符。
+ * 只移除 mark、不动文字；closeHistory 保证 Ctrl+Z 只回退这次格式移除。
+ */
+export function removeSyntaxBoundaryMark(state: EditorState, key: 'Backspace' | 'Delete'): Transaction | null {
+  const current = syntaxRevealKey.getState(state)
+  if (!current) return null
+  const target = syntaxBoundaryRemovalTarget(current.ranges, current.revealed, state.selection, key)
+  if (!target) return null
+  const mark = state.schema.marks[target.type]
+  if (!mark) return null
+  return closeHistory(state.tr.removeMark(target.from, target.to, mark))
+}
+
+/** App 挂的第二个实例：三种快捷行内 mark 光标进入/贴边时露出各自定界符。 */
+export function syntaxDelimiterReveal(): Extension {
   return Extension.create({
-    name: 'sidelightEqReveal',
+    name: 'sidelightInlineSyntaxReveal',
     addProseMirrorPlugins() {
       return [
         createRangeRevealPlugin({
-          key: eqRevealKey,
-          scan: collectEqRanges,
-          decorate: decorateEqReveal,
-          touches: eqTouchesTransaction,
+          key: syntaxRevealKey,
+          scan: collectSyntaxRevealRanges,
+          decorate: decorateSyntaxReveal,
+          touches: syntaxRevealTouchesTransaction,
           hit: revealIndexesTouching,
         }),
       ]

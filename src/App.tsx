@@ -102,7 +102,7 @@ import { ensureKatex } from './lib/katexLazy.ts'
 import { MermaidPreview } from './lib/mermaidPreview.ts'
 import { createToc } from './lib/tocRender.ts'
 import { migrateAnnotations, migrateRevisions, migrationOf, writeRevision } from './lib/revisions.ts'
-import { eqDelimiterReveal, mathReveal } from './lib/mathReveal.ts'
+import { mathReveal, removeSyntaxBoundaryMark, syntaxDelimiterReveal } from './lib/mathReveal.ts'
 import { SidelightBlockMath, SidelightInlineMath, enterMathEdit } from './lib/mathNodeView.ts'
 import { SidelightCodeBlock } from './lib/codeBlockLang.ts'
 import { hasTocSource } from './lib/toc.ts'
@@ -122,6 +122,7 @@ import { serializeDocument } from './lib/serializeDocument.ts'
 import { escapeHtmlForParse } from './lib/html.ts'
 import { inlineMarks } from './lib/inlineHtmlTags.ts'
 import { inlineSyntaxMarks } from './lib/inlineSyntax.ts'
+import { AdjacentInlineMarks } from './lib/adjacentInlineMarks.ts'
 import { EmojiInput } from './lib/emoji.ts'
 import { splitTableCellBreaks } from './lib/tableCellBreaks.ts'
 import { tableTokenizer, taskListTokenizer, type BlockTokenizer } from './lib/markdownFastPath.ts'
@@ -1237,6 +1238,8 @@ export default function App() {
     extensions: [
       StarterKit.configure({ strike: false, codeBlock: false }),
       StrikeShortcut,
+      // 中文紧贴 `**粗体**` / `*斜体*` / `~~删除线~~` 时补上 Tiptap 默认规则漏掉的前导边界
+      AdjacentInlineMarks,
       // 代码块换 NodeView：右上角显示语言、点开可换（第 91 轮 B2）；schema 名与 Markdown 序列化不变
       SidelightCodeBlock,
       ResolvingImage.configure({ allowBase64: true }),
@@ -1245,8 +1248,8 @@ export default function App() {
       SidelightBlockMath,
       // 公式 atom 被选中时露出 `$…$` / `$$…$$` 源码（第 73 轮 B-156）：装饰只挂编辑视图
       mathReveal(),
-      // `==高亮==` 的定界符随选区露出（第 74 轮 B2）：设置关时文档里没有 mark，装饰自然是空集
-      eqDelimiterReveal(),
+      // `==高亮==` / `^上标^` / `~下标~` 的定界符随选区露出，贴边处可删掉对应格式
+      syntaxDelimiterReveal(),
       // 表头边界可拖拽改列宽（第 37 轮）：columnResizing 插件已在静态依赖里，JS 增量 0
       ReusableTable.configure({ resizable: true }),
       TableRow,
@@ -1315,6 +1318,21 @@ export default function App() {
         }
         const inTable = inTableAncestry(names)
         const mod = event.ctrlKey || event.metaKey
+        if (
+          !event.isComposing &&
+          !view.composing &&
+          !mod &&
+          !event.altKey &&
+          !event.shiftKey &&
+          (event.key === 'Backspace' || event.key === 'Delete')
+        ) {
+          const tr = removeSyntaxBoundaryMark(view.state, event.key)
+          if (tr) {
+            event.preventDefault()
+            view.dispatch(tr)
+            return true
+          }
+        }
         if (inTable && mod && event.key === 'Enter') {
           event.preventDefault()
           editor?.chain().focus().addRowAfter().run()
