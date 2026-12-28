@@ -27,7 +27,7 @@
   --focus-offset: 2px;
   --shadow: rgba(28, 31, 34, 0.05);
   --font-ui: "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
-  --font-read: "Source Han Serif SC", "Noto Serif SC", "Songti SC", "SimSun", Georgia, serif;
+  --font-read: Georgia, "Times New Roman", "Noto Serif SC", "思源宋体 CN", "Songti SC", "SimSun", "Source Han Serif SC", serif;
   --font-mono: ui-monospace, "Cascadia Code", Consolas, monospace;
   /* 用户可见的小字统一用这一档，别再散写 10 / 11 / 11.5 */
   --text-xs: 12px;
@@ -1427,7 +1427,7 @@ button:disabled {
 
 .rail-empty-title {
   margin: 0 0 4px;
-  font-family: var(--font-read);
+  font-family: var(--font-ui);
   font-size: 13px;
   color: var(--ink-soft);
 }
@@ -1492,7 +1492,7 @@ button:disabled {
 
 .rail-snap-title {
   margin: 0;
-  font-family: var(--font-read);
+  font-family: var(--font-ui);
   font-size: 13px;
   font-weight: 600;
   color: var(--ink-soft);
@@ -1577,7 +1577,7 @@ button:disabled {
 }
 
 .rail-diff-title {
-  font-family: var(--font-read);
+  font-family: var(--font-ui);
   font-size: 14px;
   font-weight: 600;
   color: var(--ink);
@@ -1692,7 +1692,7 @@ button:disabled {
 }
 
 .rail-chat-title {
-  font-family: var(--font-read);
+  font-family: var(--font-ui);
   font-size: 13px;
   color: var(--ink-soft);
 }
@@ -2242,6 +2242,112 @@ button:disabled {
   margin-top: 4px;
   font-size: 12px;
   color: var(--ink-soft);
+}
+
+/* 字体（第 147 轮）：中文 / 英文 / 代码三行同块常显在正文字号下方。
+   每行标签与输入同排，窄窗可收窄；读取按钮在块标题右侧，与输入不同排。 */
+.reading-font-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 8px;
+  margin-bottom: 6px;
+}
+
+.field .reading-font-title {
+  margin: 0;
+  font-size: var(--text-xs);
+  color: var(--ink-soft);
+}
+
+.reading-font-rows {
+  display: grid;
+  gap: 6px;
+}
+
+.reading-font-row {
+  display: grid;
+  grid-template-columns: 4.5em minmax(0, 1fr);
+  align-items: center;
+  column-gap: 8px;
+  font-size: var(--text-xs);
+}
+
+.field .reading-font-label {
+  margin: 0;
+  font-size: var(--text-xs);
+  color: var(--ink-soft);
+  cursor: pointer;
+}
+
+/* 覆盖 .field input 的 width:100%；min-width:0 让输入能收窄，不撑破窄窗 */
+.field .reading-font-row input {
+  width: 100%;
+  min-width: 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  font-size: 13px;
+}
+
+.reading-font-read {
+  flex: none;
+  padding: 4px 8px;
+  white-space: nowrap;
+  font-size: var(--text-xs);
+  color: var(--ink-soft);
+  background: var(--paper);
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+}
+
+.reading-font-read[aria-disabled='true'] {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.reading-font-read[aria-disabled='true']:hover {
+  color: var(--ink-soft);
+  background: var(--paper);
+}
+
+.reading-font-field .field-hint {
+  margin: 4px 0 0;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.reading-font-field .reading-font-error {
+  color: var(--warn);
+}
+
+/* 样张：正文（中英混排）与代码各一行，沿用纸底与细线；长串可断行 */
+.reading-font-samples {
+  display: grid;
+  gap: 4px;
+  margin-top: 8px;
+}
+
+.reading-font-preview {
+  margin: 0;
+  padding: 6px 10px;
+  max-width: 100%;
+  font-size: var(--editor-size, 17px);
+  line-height: 1.45;
+  color: var(--ink);
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow-wrap: anywhere;
+}
+
+.reading-font-code-preview {
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.reading-font-field .reading-font-actions {
+  margin: 8px 0 0;
 }
 
 /* 第 80 轮 A3（B-150）：设置面板按节折叠。summary 是原生开合钮，不进 Tab 序的额外站（浏览器默认它可聚焦） */

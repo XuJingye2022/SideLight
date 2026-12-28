@@ -1,5 +1,6 @@
 import { DEFAULT_KEYBINDINGS, resolveKeybindings, type Keybindings } from './keybindings.ts'
 import { DEFAULT_USER_PROMPT } from './prompt.ts'
+import { normalizeFontFamily } from './readingFont.ts'
 import type { SearchProvider } from './search.ts'
 import { isThemeChoice, type ThemeChoice } from './themes.ts'
 import {
@@ -19,6 +20,12 @@ export type Settings = {
   model: string
   /** 正文字号，像素 */
   fontSize: number
+  /** 中文字体族名；空串 = 用默认中文字体栈 */
+  chineseFont: string
+  /** 英文字体族名；空串 = 用默认西文字体栈（Georgia 等） */
+  latinFont: string
+  /** 代码与等宽文本字体族名；空串 = 用默认等宽栈 */
+  codeFont: string
   /** 整页缩放，百分比：只缩界面与正文，不改 --editor-size（第 51 轮 B-001） */
   pageZoom: number
   /** 浅色 / 深色 / 跟随系统 */
@@ -81,6 +88,10 @@ export const DEFAULT_SETTINGS: Settings = {
   apiKey: '',
   model: 'deepseek-chat',
   fontSize: 17,
+  // 第 147 轮：默认字体交给 --font-read / --font-mono 的 CSS 栈；旧存档缺键读成空串，不升版本
+  chineseFont: '',
+  latinFont: '',
+  codeFont: '',
   pageZoom: 100,
   theme: 'system',
   searchProvider: 'off',
@@ -140,6 +151,8 @@ type StoredSettings = Partial<Omit<Settings, 'headingNumberTemplates'>> & {
   analysisPrompt?: string
   headingNumberTemplates?: unknown
   headingNumberTemplate?: unknown
+  /** 第 147 轮第一版的单字体设置：现在迁到中文字体，旧值不丢 */
+  readingFont?: unknown
 }
 
 /** 没有存档 / 读到坏 JSON 时也返回独立的模板数组，调用方改返回值不会污染 DEFAULT_SETTINGS */
@@ -185,11 +198,16 @@ export function loadSettings(): Settings {
     // 空值回落默认；旧默认（v1/v2）升级成新默认；自定义原样保留，绝不覆盖
     const userPrompt =
       savedPrompt.trim().length === 0 || (savedVersion < 3 && legacyDefault) ? DEFAULT_USER_PROMPT : savedPrompt
+    const legacyReadingFont = normalizeFontFamily(parsed.readingFont)
     return {
       baseUrl: parsed.baseUrl?.trim() || DEFAULT_SETTINGS.baseUrl,
       apiKey: parsed.baseUrl?.trim() ? parsed.apiKey ?? '' : '',
       model: parsed.model?.trim() || DEFAULT_SETTINGS.model,
       fontSize: clampFontSize(parsed.fontSize ?? DEFAULT_SETTINGS.fontSize),
+      // 旧存档没有这些键 → ''；第一版的单字体 readingFont 迁成中文字体，其他两项回默认。
+      chineseFont: normalizeFontFamily(parsed.chineseFont) || legacyReadingFont,
+      latinFont: normalizeFontFamily(parsed.latinFont),
+      codeFont: normalizeFontFamily(parsed.codeFont),
       // 旧存档没有这个键：读出来必须是 100，不能把整页放大成别倍
       pageZoom: clampPageZoom(parsed.pageZoom ?? DEFAULT_SETTINGS.pageZoom),
       // 三档模式或内置主题 id（第 55 轮 B-105）；不认识的写回默认，不白屏

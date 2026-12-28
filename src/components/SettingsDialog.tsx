@@ -1,4 +1,11 @@
 import { updateProviderSettings, validModelAddress } from '../lib/settings.ts'
+import {
+  MAX_FONT_FAMILY_LENGTH,
+  codeFontStack,
+  normalizeFontFamily,
+  readingFontStack,
+} from '../lib/readingFont.ts'
+import { listLocalFontFamilies, localFontsErrorMessage, localFontsSupported } from '../lib/localFonts.ts'
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
 
 import {
@@ -43,27 +50,96 @@ type Props = {
   onShowShortcuts: () => void
 }
 
+/** 空串（含只输空白）合法；非空但归一化后为空，说明超长或含 `<`、`>`、控制字符 */
+function invalidFontName(value: string): boolean {
+  return value.trim().length > 0 && normalizeFontFamily(value) === ''
+}
+
 export function SettingsDialog({ open, settings, onSave, onClose, onShowShortcuts }: Props) {
   const [draft, setDraft] = useState<Settings>(settings)
   /** 正在录制的命令；只由点击（或按钮上的 Enter 触发 click）进入，Tab 聚焦不进入 */
   const [recording, setRecording] = useState<KeyBindingId | null>(null)
   /** 录制结果/拒绝理由，role=status 播报 */
   const [keyMessage, setKeyMessage] = useState('')
+  /** 本机字体族名只保存在组件内存里，不写 localStorage */
+  const [localFontFamilies, setLocalFontFamilies] = useState<readonly string[]>([])
+  const [fontsLoading, setFontsLoading] = useState(false)
+  const [fontsMessage, setFontsMessage] = useState('')
+  /** 每次重开/设置变化、开始读取时递增；迟到的 Promise 结果对不上纪元就丢弃 */
+  const fontEpochRef = useRef(0)
   const dialogRef = useRef<HTMLDivElement | null>(null)
+  const chineseFontInputRef = useRef<HTMLInputElement | null>(null)
   const themeOptionsRef = useRef<HTMLDivElement | null>(null)
   useDialogFocus(open, dialogRef)
 
   // 对话框常驻，每次打开都把草稿同步成当前设置，避免保存时把刚改的值盖回去
   useEffect(() => {
+    fontEpochRef.current += 1
     if (open) setDraft(settings)
     setRecording(null)
     setKeyMessage('')
+    // 本机字体列表只在组件内存里：每次开合/设置变化都清空加载态与结果
+    setLocalFontFamilies([])
+    setFontsLoading(false)
+    setFontsMessage('')
+    // 关闭或卸载后才结束的读取不再写入状态
+    return () => {
+      fontEpochRef.current += 1
+    }
   }, [open, settings])
 
   if (!open) return null
 
   const invalidEndpoint = !!draft.apiKey.trim() && !validModelAddress(draft.baseUrl)
+  const invalidChineseFont = invalidFontName(draft.chineseFont)
+  const invalidLatinFont = invalidFontName(draft.latinFont)
+  const invalidCodeFont = invalidFontName(draft.codeFont)
+  const invalidFonts = invalidChineseFont || invalidLatinFont || invalidCodeFont
+  const hasCustomFonts = draft.chineseFont !== '' || draft.latinFont !== '' || draft.codeFont !== ''
+  const fontDescribedBy = `reading-font-hint reading-font-privacy reading-font-status${
+    invalidFonts ? ' reading-font-error' : ''
+  }`
+  const canListLocalFonts = localFontsSupported()
+  const fontsStatus = !canListLocalFonts
+    ? '当前宿主不能列出本机字体，可以直接输入字体族名。'
+    : fontsLoading
+      ? '正在读取本机字体名称…'
+      : fontsMessage
   const update = (patch: Partial<Settings>) => setDraft((current) => updateProviderSettings(current, patch))
+  const clearFonts = () => {
+    update({ chineseFont: '', latinFont: '', codeFont: '' })
+    // 按钮会随三项清空而消失：先把焦点放到始终存在的输入框，避免掉到 body
+    chineseFontInputRef.current?.focus()
+  }
+
+  // 点击里同步发起读取，不先 await 任何东西，保住用户手势
+  const readLocalFonts = () => {
+    if (fontsLoading) return
+    const epoch = ++fontEpochRef.current
+    setFontsLoading(true)
+    setFontsMessage('')
+    let request: Promise<readonly string[]>
+    try {
+      request = listLocalFontFamilies()
+    } catch (error) {
+      setFontsLoading(false)
+      setFontsMessage(localFontsErrorMessage(error))
+      return
+    }
+    void request.then(
+      (families) => {
+        if (fontEpochRef.current !== epoch) return
+        setLocalFontFamilies(families)
+        setFontsLoading(false)
+        setFontsMessage(`已读取 ${families.length} 个字体族。点任一输入框可筛选选择。`)
+      },
+      (error) => {
+        if (fontEpochRef.current !== epoch) return
+        setFontsLoading(false)
+        setFontsMessage(localFontsErrorMessage(error))
+      },
+    )
+  }
 
   const setBinding = (id: KeyBindingId, keys: string) => {
     setDraft((current) => ({ ...current, keybindings: { ...current.keybindings, [id]: keys } }))
@@ -206,6 +282,114 @@ export function SettingsDialog({ open, settings, onSave, onClose, onShowShortcut
             onChange={(event) => update({ fontSize: Number(event.target.value) })}
           />
         </label>
+
+        {/* 第 147 轮：中文 / 英文 / 代码三个字体角色同块常显；英文在前，中文补汉字，代码字体独立。 */}
+        <div className="field reading-font-field">
+          <div className="reading-font-head">
+            <span className="reading-font-title">字体</span>
+            {canListLocalFonts && (
+              <button
+                type="button"
+                className="reading-font-read"
+                aria-disabled={fontsLoading}
+                onClick={readLocalFonts}
+              >
+                {fontsLoading ? '正在读取…' : '读取本机字体…'}
+              </button>
+            )}
+          </div>
+          <div className="reading-font-rows">
+            <div className="reading-font-row">
+              <label className="reading-font-label" htmlFor="chinese-font">
+                中文字体
+              </label>
+              <input
+                ref={chineseFontInputRef}
+                id="chinese-font"
+                list="reading-font-options"
+                value={draft.chineseFont}
+                maxLength={MAX_FONT_FAMILY_LENGTH}
+                spellCheck={false}
+                placeholder="默认（Noto Serif SC / 思源宋体 CN）"
+                aria-invalid={invalidChineseFont}
+                aria-describedby={fontDescribedBy}
+                onChange={(event) => update({ chineseFont: event.target.value })}
+              />
+            </div>
+            <div className="reading-font-row">
+              <label className="reading-font-label" htmlFor="latin-font">
+                英文字体
+              </label>
+              <input
+                id="latin-font"
+                list="reading-font-options"
+                value={draft.latinFont}
+                maxLength={MAX_FONT_FAMILY_LENGTH}
+                spellCheck={false}
+                placeholder="默认（Georgia）"
+                aria-invalid={invalidLatinFont}
+                aria-describedby={fontDescribedBy}
+                onChange={(event) => update({ latinFont: event.target.value })}
+              />
+            </div>
+            <div className="reading-font-row">
+              <label className="reading-font-label" htmlFor="code-font">
+                代码字体
+              </label>
+              <input
+                id="code-font"
+                list="reading-font-options"
+                value={draft.codeFont}
+                maxLength={MAX_FONT_FAMILY_LENGTH}
+                spellCheck={false}
+                placeholder="默认（Consolas 等）"
+                aria-invalid={invalidCodeFont}
+                aria-describedby={fontDescribedBy}
+                onChange={(event) => update({ codeFont: event.target.value })}
+              />
+            </div>
+          </div>
+          <datalist id="reading-font-options">
+            {localFontFamilies.map((family, index) => (
+              <option key={`${family}-${index}`} value={family} />
+            ))}
+          </datalist>
+          <p className="field-hint" id="reading-font-hint">
+            留空用默认；英文会先用英文字体，汉字由中文字体补上（所选英文字体若自带汉字会一并显示这些汉字）；所选字体不存在时各自回退默认。中英文字体影响正文、预览、批注引文与 HTML 导出，不改侧栏标题等界面字体；代码字体作用于行内代码、代码块、源码模式等使用等宽字体的地方。
+          </p>
+          <p className="field-hint" id="reading-font-privacy">
+            只读取字体名称，不上传字体文件，不联网；字体列表只在本次设置里，不保存。
+          </p>
+          <p className="field-hint reading-font-status" id="reading-font-status" role="status">
+            {fontsStatus}
+          </p>
+          {invalidFonts && (
+            <p className="field-hint reading-font-error" id="reading-font-error" role="alert">
+              {`字体名不能含 <、> 或控制字符，最多 ${MAX_FONT_FAMILY_LENGTH} 个字符。`}
+            </p>
+          )}
+          <div className="reading-font-samples">
+            <p
+              className="reading-font-preview"
+              style={{ fontFamily: readingFontStack({ chineseFont: draft.chineseFont, latinFont: draft.latinFont }) }}
+            >
+              数据合成的方法 · Sidelight 123
+            </p>
+            <p
+              className="reading-font-preview reading-font-code-preview"
+              style={{ fontFamily: codeFontStack(draft.codeFont) }}
+            >
+              {'const light = "Sidelight 123"'}
+            </p>
+          </div>
+          {hasCustomFonts && (
+            <div className="dialog-inline reading-font-actions">
+              <button type="button" onClick={clearFonts}>
+                恢复默认字体
+              </button>
+            </div>
+          )}
+        </div>
 
         {/* issue #4：标题级别标记与自动编号（只是视图 / 输出装饰，不写进 Markdown）；默认闭合，沿用分节折叠 */}
         <details className="settings-group">
@@ -423,7 +607,7 @@ export function SettingsDialog({ open, settings, onSave, onClose, onShowShortcut
           <button type="button" onClick={onClose}>
             取消
           </button>
-          <button type="button" className="primary" disabled={invalidEndpoint} onClick={() => onSave(draft)}>
+          <button type="button" className="primary" disabled={invalidEndpoint || invalidFonts} onClick={() => onSave(draft)}>
             保存
           </button>
         </div>

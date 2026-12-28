@@ -384,3 +384,86 @@ test('标题设置：落盘写 headingNumberTemplates（旧键不再写），读
   assert.equal(read.pageZoom, 100)
   assert.equal(read.sidebarWidth, 218)
 })
+
+/* ── 自定义中文字体 / 英文字体 / 代码字体 ───────────────────────────── */
+
+test('字体设置：三项默认都是空串，不升 SETTINGS_VERSION', async () => {
+  const { DEFAULT_SETTINGS, SETTINGS_VERSION, loadSettings } = await setup(undefined)
+  assert.equal(DEFAULT_SETTINGS.chineseFont, '')
+  assert.equal(DEFAULT_SETTINGS.latinFont, '')
+  assert.equal(DEFAULT_SETTINGS.codeFont, '')
+  const loaded = loadSettings()
+  assert.equal(loaded.chineseFont, '')
+  assert.equal(loaded.latinFont, '')
+  assert.equal(loaded.codeFont, '')
+  assert.equal(SETTINGS_VERSION, 2)
+})
+
+test('字体设置：旧存档缺键读空；第一版 readingFont 迁成中文字体', async () => {
+  const old = await setup({ fontSize: 17, settingsVersion: 2 })
+  const loaded = old.loadSettings()
+  assert.equal(loaded.chineseFont, '')
+  assert.equal(loaded.latinFont, '')
+  assert.equal(loaded.codeFont, '')
+  assert.equal(loaded.settingsVersion, 2)
+
+  const legacy = await setup({ readingFont: 'STZhongsong' })
+  const migrated = legacy.loadSettings()
+  assert.equal(migrated.chineseFont, 'STZhongsong')
+  assert.equal(migrated.latinFont, '')
+  assert.equal(migrated.codeFont, '')
+  assert.equal('readingFont' in migrated, false, '旧字段不再进入当前设置形状')
+
+  const explicit = await setup({ readingFont: 'STZhongsong', chineseFont: '  Noto   Serif SC  ' })
+  assert.equal(explicit.loadSettings().chineseFont, 'Noto Serif SC', '新的中文字体优先于旧字段')
+})
+
+test('字体设置：三项自定义字体落盘后读回保留，读取时把连续空白归一', async () => {
+  const { storage, loadSettings, saveSettings } = await setup(undefined)
+  const loaded = loadSettings()
+  loaded.chineseFont = 'LXGW WenKai'
+  loaded.latinFont = 'Roboto Slab'
+  loaded.codeFont = 'JetBrains Mono'
+  saveSettings(loaded)
+  const saved = JSON.parse(storage.getItem(KEY) as string) as Record<string, unknown>
+  assert.equal(saved.chineseFont, 'LXGW WenKai')
+  assert.equal(saved.latinFont, 'Roboto Slab')
+  assert.equal(saved.codeFont, 'JetBrains Mono')
+  assert.equal('readingFont' in saved, false)
+  assert.equal(saved.settingsVersion, 2)
+  assert.equal(loadSettings().chineseFont, 'LXGW WenKai')
+  assert.equal(loadSettings().latinFont, 'Roboto Slab')
+  assert.equal(loadSettings().codeFont, 'JetBrains Mono')
+
+  storage.setItem(KEY, JSON.stringify({ ...saved, chineseFont: '  霞鹜   文楷  ', latinFont: '  Georgia   Serif ', codeFont: '  Fira   Code ' }))
+  const spaced = loadSettings()
+  assert.equal(spaced.chineseFont, '霞鹜 文楷')
+  assert.equal(spaced.latinFont, 'Georgia Serif')
+  assert.equal(spaced.codeFont, 'Fira Code')
+})
+
+test('字体设置：非法值（含尖括号、控制字符、超长、非字符串）逐项读成空串', async () => {
+  const badValues: unknown[] = [
+    '</style><script>alert(1)</script>',
+    'Noto < Sans',
+    'Noto > Sans',
+    'Bad\nFont',
+    'Bad\tFont',
+    42,
+    null,
+    'x'.repeat(121),
+  ]
+  for (const bad of badValues) {
+    const { loadSettings } = await setup({ chineseFont: bad, latinFont: bad, codeFont: bad })
+    const loaded = loadSettings()
+    assert.equal(loaded.chineseFont, '', `chineseFont=${JSON.stringify(bad)} 应读成空串`)
+    assert.equal(loaded.latinFont, '', `latinFont=${JSON.stringify(bad)} 应读成空串`)
+    assert.equal(loaded.codeFont, '', `codeFont=${JSON.stringify(bad)} 应读成空串`)
+  }
+  const valid = await setup({ chineseFont: '  Noto   Serif SC  ', latinFont: '  Georgia  ', codeFont: '  Consolas  ' })
+  const loaded = valid.loadSettings()
+  assert.equal(loaded.chineseFont, 'Noto Serif SC')
+  assert.equal(loaded.latinFont, 'Georgia')
+  assert.equal(loaded.codeFont, 'Consolas')
+  assert.equal(loaded.settingsVersion, 2)
+})

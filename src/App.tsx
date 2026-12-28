@@ -136,6 +136,7 @@ import { observerCtor, OBSERVER_DEBOUNCE_MS, POLL_INTERVAL_MS, shouldAutoRefresh
 import { clampFontSize, clampPageZoom, clampSidebarWidth, DEFAULT_SETTINGS, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, PAGE_ZOOM_STEP } from './lib/settings.ts'
 import { matchKeybinding, resolveKeybindings, type Keybindings } from './lib/keybindings.ts'
 import { hasKey, loadSettings, saveSettings, type Settings } from './lib/settings.ts'
+import { codeFontStack, normalizeFontFamily, readingFontStack } from './lib/readingFont.ts'
 import { createSmartTyping } from './lib/smartTyping.ts'
 import { countParagraphs, countText, type TextStats } from './lib/wordcount.ts'
 import {
@@ -2741,6 +2742,26 @@ export default function App() {
   useEffect(() => {
     document.documentElement.style.setProperty('--editor-size', `${settings.fontSize}px`)
   }, [settings.fontSize])
+
+  useEffect(() => {
+    if (normalizeFontFamily(settings.chineseFont).length > 0 || normalizeFontFamily(settings.latinFont).length > 0) {
+      document.documentElement.style.setProperty(
+        '--font-read',
+        readingFontStack({ chineseFont: settings.chineseFont, latinFont: settings.latinFont }),
+      )
+    } else {
+      // 空 / 非法值不写内联变量，交给 styles.css 的 --font-read 默认栈
+      document.documentElement.style.removeProperty('--font-read')
+    }
+  }, [settings.chineseFont, settings.latinFont])
+
+  useEffect(() => {
+    if (normalizeFontFamily(settings.codeFont).length > 0) {
+      document.documentElement.style.setProperty('--font-mono', codeFontStack(settings.codeFont))
+    } else {
+      document.documentElement.style.removeProperty('--font-mono')
+    }
+  }, [settings.codeFont])
 
   const setFontSize = useCallback((value: number) => {
     setSettings((current) => {
@@ -5940,6 +5961,9 @@ export default function App() {
     const safe = {
       ...next,
       fontSize: clampFontSize(next.fontSize),
+      chineseFont: normalizeFontFamily(next.chineseFont),
+      latinFont: normalizeFontFamily(next.latinFont),
+      codeFont: normalizeFontFamily(next.codeFont),
       keybindings: resolveKeybindings(next.keybindings),
       // issue #4：六级模板逐级归一（空串 = 不显示编号，非法项回退该级默认）
       headingNumberTemplates: normalizeHeadingNumberTemplates(next.headingNumberTemplates),
@@ -6351,6 +6375,8 @@ export default function App() {
               ),
             ),
             fontSize: settings.fontSize,
+            fontFamily: readingFontStack({ chineseFont: settings.chineseFont, latinFont: settings.latinFont }),
+            codeFontFamily: codeFontStack(settings.codeFont),
             frontmatter: frontmatterRef.current,
             footnotes: footnotesRef.current,
             headingTemplates,
@@ -6379,6 +6405,9 @@ export default function App() {
       docName,
       currentMarkdown,
       settings.fontSize,
+      settings.chineseFont,
+      settings.latinFont,
+      settings.codeFont,
       settings.headingNumbering,
       settings.headingNumberTemplates,
       saveBlob,

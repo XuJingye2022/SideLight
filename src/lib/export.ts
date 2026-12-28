@@ -4,6 +4,7 @@ import katex from './katexLazy.ts'
 
 import { applyHeadingNumberHtml, numberHeadingsInDoc } from './headingNumbers.ts'
 import { mathToPlainText, replaceMathHtml } from './math.ts'
+import { DEFAULT_CODE_FONT_STACK, DEFAULT_READING_FONT_STACK } from './readingFont.ts'
 import { isTocMarkerText, tocEntries, tocParagraphPositions, tocShouldRender } from './toc.ts'
 
 const ESCAPES: Record<string, string> = {
@@ -152,6 +153,8 @@ export type HtmlExportOptions = {
   fontSize?: number
   /** 粗体、斜体、表格都靠这段样式，导出文件不依赖外部资源 */
   fontFamily?: string
+  /** 行内代码、代码块用的等宽字体栈；不传用默认 */
+  codeFontFamily?: string
   /** YAML frontmatter，原样展示在正文上方 */
   frontmatter?: string
   /** 脚注定义块，渲染成文末的注释列表 */
@@ -212,7 +215,6 @@ const STYLES = `
     margin: 0 auto;
     max-width: 42rem;
     padding: 56px 24px 120px;
-    font-family: inherit;
     font-size: var(--export-size, 17px);
     line-height: 1.9;
     color: #1d2023;
@@ -232,7 +234,7 @@ const STYLES = `
     color: #565c61;
   }
   code {
-    font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
+    font-family: var(--export-code-font);
     font-size: 0.88em;
     background: #e8f0ed;
     padding: 0.12em 0.36em;
@@ -382,7 +384,8 @@ export function buildPlainText(html: string): string {
 export function buildHtmlDocument(options: HtmlExportOptions): string {
   const title = escapeHtml(options.title.replace(/\.md$/i, ''))
   const size = options.fontSize ?? 17
-  const font = options.fontFamily ?? '"Source Han Serif SC", "Noto Serif SC", "Songti SC", Georgia, serif'
+  const font = options.fontFamily ?? DEFAULT_READING_FONT_STACK
+  const codeFont = options.codeFontFamily ?? DEFAULT_CODE_FONT_STACK
   const bodyHtml = replaceMathHtml(options.bodyHtml, renderMathml)
   // issue #4：编号只加在输出上（正文先渲染 MathML，再插编号；脚注的「注释」标题不参与编号）
   const numberedHtml =
@@ -395,7 +398,7 @@ export function buildHtmlDocument(options: HtmlExportOptions): string {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${title}</title>
 <style>
-  :root { --export-size: ${size}px; }
+  :root { --export-size: ${size}px; --export-code-font: ${codeFont}; }
   body { font-family: ${font}; }
 ${STYLES}
 </style>

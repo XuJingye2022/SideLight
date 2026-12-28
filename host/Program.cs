@@ -4425,6 +4425,19 @@ static class Program
         {
             e.State = CoreWebView2PermissionState.Allow;
         }
+        // 设置里的「读取本机字体…」需要 Local Fonts 权限。只对本应用的回环页面放行，
+        // 不把用户字体列表交给别的来源。
+        else if (e.PermissionKind == CoreWebView2PermissionKind.LocalFonts && IsOwnAppOrigin(e.Uri))
+        {
+            e.State = CoreWebView2PermissionState.Allow;
+        }
+    }
+
+    static bool IsOwnAppOrigin(string url)
+    {
+        Uri uri;
+        if (!Uri.TryCreate(url, UriKind.Absolute, out uri)) return false;
+        return uri.Scheme == Uri.UriSchemeHttp && uri.Host == "127.0.0.1" && uri.Port == port;
     }
 
     static string lastDownloadDir;
