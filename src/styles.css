@@ -1007,15 +1007,52 @@ button:disabled {
   border-radius: 2px;
 }
 
-/* 第 74 轮 B2 / 第 79 轮 B-161：选区进到 `==高亮==` 里（或贴在两端）时，把两个定界符画回来。
-   定界符是两条 `Decoration.widget`（真 DOM，类名 `sl-eq-delim`），不是伪元素：`==a**b**c==`
-   是三个文本节点，行内装饰会让伪元素跟着每个 span 各画一遍。定界符不占正文字符——写回仍是
-   原文的 `==`；移开选区 widget 就撤掉。 */
-.doc-body .sl-eq-delim {
+/* 行内 mark 的源码视图片段：进入时藏起原富文本，原位换成可逐字符编辑的 Markdown。
+   语法字符和内容用同一段真实文字，样式只负责让内容看起来仍是原来的格式。 */
+.doc-body .sl-inline-source-hidden {
+  display: none;
+}
+
+.doc-body .sl-inline-source-wrap {
+  display: inline;
+}
+
+.doc-body .sl-inline-source {
+  outline: none;
+  white-space: pre-wrap;
+}
+
+.doc-body .sl-inline-source .sl-source-marker {
   color: var(--ink-faint);
+  font-weight: 400;
+  font-style: normal;
+  text-decoration: none;
+  background: none;
+}
+
+.doc-body .sl-inline-source .sl-source-bold {
+  font-weight: 700;
+}
+
+.doc-body .sl-inline-source .sl-source-italic {
+  font-style: italic;
+}
+
+.doc-body .sl-inline-source .sl-source-strike {
+  text-decoration: line-through;
+}
+
+.doc-body .sl-inline-source .sl-source-code {
   font-family: var(--font-mono);
-  font-size: 0.92em;
-  user-select: none;
+  font-size: 0.87em;
+  background: var(--accent-wash);
+  padding: 0.12em 0.36em;
+  border-radius: 4px;
+}
+
+.doc-body .sl-inline-source .sl-source-link {
+  color: var(--accent);
+  border-bottom: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
 }
 
 .doc-body .sl-sup {
@@ -4068,7 +4105,7 @@ button:disabled {
   /* 第 78 轮 B-160：露出定界符是屏幕上「选中即露源码」的装饰（第 73/74 轮），纸面不该有。
      选择器逐字照屏幕那几条；@media 不加权重，靠本块在 :856 / :2129 之后胜出。
      `.sl-math-reveal` 只在选区落在公式上时才存在，这里恢复的是「万一正在露出」时的纸面表现；
-     `==` 的定界符自第 79 轮 B-161 起是 `.sl-eq-delim` widget，直接 display:none 即可。 */
+     行内 mark 的源码片段同样只属于屏幕。 */
   .doc-body .tiptap-mathematics-render.sl-math-reveal {
     font-family: inherit;
     font-size: inherit;
@@ -4085,8 +4122,13 @@ button:disabled {
     content: none;
   }
 
-  .doc-body .sl-eq-delim {
+  .doc-body .sl-inline-source-wrap {
     display: none;
+  }
+
+  /* 光标正停在片段里也要能打印：把被它藏起来的富文本放回纸面。 */
+  .doc-body .sl-inline-source-hidden {
+    display: inline;
   }
 
   /* 0.35.0 反馈①：纸面不印编辑视图的级别药丸——药丸默认 display:none，显示规则只在 @media screen 里；
